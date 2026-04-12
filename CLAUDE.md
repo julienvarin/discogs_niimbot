@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project Overview
+
+Tool for generating and printing physical record labels from a Discogs vinyl collection. Fetches release metadata from the Discogs API, generates PNG label images (optimized for a Niimbot B1 thermal printer at 50x30mm), and sends them to the printer via Bluetooth.
+
+## Project Structure
+
+```
+print_labels_api.py      — Main script (API-based workflow)
+generate_label_png.py    — Label layout engine (imported by main script)
+nimmy/                   — BLE printer library (local copy, modified from NiimPrintX)
+labels/                  — Generated label sessions (gitignored)
+.collection_cache.json   — Runtime collection cache (gitignored)
+venv/                    — Python virtualenv (gitignored)
+```
+
+## Key Scripts
+
+- **`print_labels_api.py`** — Primary script. API-only workflow: authenticates with Discogs token (`~/.discogs_token`), fetches collection via API, interactive search/select, generates labels, prints. Supports a local collection cache (`.collection_cache.json`) with incremental refresh. Uses async BLE printing via `nimmy` (single connection for batch).
+- **`generate_label_png.py`** — Label layout engine. Defines the 3-row grid layout, font auto-shrinking logic, and `generate_label()` function. Pure PIL — no pandas dependency. Has a `main()` that generates a sample test label.
+
+## Architecture
+
+### Data Flow
+1. **Input**: Discogs API (authenticated via personal token in `~/.discogs_token`)
+2. **Processing**: Clean artist/label names (remove trailing `(N)` disambiguation), strip URLs from notes, format track indicators as line breaks, fetch country/styles from `/releases/{id}` endpoint
+3. **Label generation**: `generate_label_png.generate_label(data_dict, output_path)` — PIL-based, 768x460px (2x scale of 384x230 B1 native), auto-shrinks fonts to fit blocks
+4. **Preview**: Grid contact sheet opened in macOS Preview
+5. **Print**: Resize to 384x230, send via Bluetooth to Niimbot B1
+
+### Label Layout (`generate_label_png.py`)
+Three-row grid, all coordinates defined in `BLOCKS` dict with 2x SCALE factor:
+- **Row 1**: Year + Country (left), Artist - Title (right, up to 4 lines)
+- **Row 2**: Collection Notes (full width, up to 4 lines)
+- **Row 3**: Collection Style + Label (split), Discogs Styles (full width below)
+
+Font rendering uses Helvetica from macOS system fonts (`/System/Library/Fonts/Helvetica.ttc`).
+
+Pass `debug_blocks=True` to `generate_label()` to render block outlines for layout debugging.
+
+### Label Data Dict Keys
+All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collection Style`, `Style(s)`, `Artist - Title`, `Label(s)`
+
+### Discogs API
+- Authenticated: uses personal token, handles 429 rate limiting with 60s backoff
+- Collection cache in `.collection_cache.json`, refreshes page 1 on each run
+
+### Printer
+- Niimbot B1 thermal label printer, 203 DPI, 384px max width
+- Uses `nimmy/` package (local copy of NiimPrintX's nimmy, with modifications to `printer.py`, `logger_config.py`) — imported directly, no path hacks needed
+- Print batching: `_print_all()` sends `start_print`/`end_print` once per batch, cycling only `start_page_print`/`end_page_print` per label to avoid blank label feeds from repeated calibration
+
+## Running
+
+```bash
+# Activate virtualenv
+source venv/bin/activate
+
+# Main workflow
+python3 print_labels_api.py
+
+# Test label layout only (generates labels/label_test.png + debug version with block outlines)
+python3 generate_label_png.py
+```
+
+### Interactive mode shortcuts
+- Type text to search by artist/title/label; press `0`–`4` to pick a result
+- Paste a release ID or Discogs URL and press Enter to add directly
+- `Ctrl+R` — refresh collection (re-fetches page 1)
+- `Ctrl+U` — clear current input
+- Empty Enter when records are selected → proceed to label generation
+
+## Dependencies
+
+Python 3.13, key packages: `Pillow`, `requests`, `tqdm`, `bleak`, `loguru`. No `requirements.txt` — dependencies are in the `venv/` virtualenv.
+
+## Output Files
+
+- `labels/labels-YYYY-MM-DD/` — Generated label PNGs per session, with `preview.png` contact sheet

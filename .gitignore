@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+
+# Generated labels
+labels/
+
+# Runtime data
+.collection_cache.json
+.printer_state.json
+
+# OS
+.DS_Store
+
+# Claude Code
+.claude/

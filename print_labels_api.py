@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""
+API-only Discogs label print script.
+Fetches collection directly from Discogs API → interactive search → label generation → preview → print.
+
+No CSV export needed. Uses a personal Discogs token stored in ~/.discogs_token.
+"""
+
+import asyncio
+import json
+import os
+import re
+import sys
+import tty
+import termios
+import math
+import time
+import subprocess
+from datetime import datetime
+
+import requests
+from PIL import Image, ImageDraw, ImageFont
+
+from generate_label_png import generate_label, LABEL_WIDTH, LABEL_HEIGHT
+
+
+# === Constants ===
+
+TOKEN_PATH = os.path.expanduser("~/.discogs_token")
+API_BASE = "https://api.discogs.com"
+USER_AGENT = "DiscogsNiimbot/1.0"
+
+
+# === Token management ===
+
+def load_token():
+    """Read Discogs personal token from ~/.discogs_token, prompting on first run."""
+    if os.path.exists(TOKEN_PATH):
+        with open(TOKEN_PATH) as f:
+            token = f.read().strip()
+        if token:
+            return token
+
+    print("\nNo Discogs token found.")
+    print("Generate one at: https://www.discogs.com/settings/developers")
+    print("Click 'Generate new token', then paste it here.\n")
+    token = input("Token: ").strip()
+    if not token:
+        print("No token provided. Exiting.")
+        sys.exit(1)
+    with open(TOKEN_PATH, 'w') as f:
+        f.write(token)
+    os.chmod(TOKEN_PATH, 0o600)
+    print(f"Token saved to {TOKEN_PATH}")
+    return token
+
+
+def api_headers(token):
+    """Return headers for authenticated Discogs API requests."""
+    return {
+        "Authorization": f"Discogs token={token}",
+        "User-Agent": USER_AGENT,
+    }
+
+
+# === API helpers ===
+
+def api_get(endpoint, token, params=None, _retries=3):
+    """Make an authenticated GET request to the Discogs API. Returns parsed JSON or None."""
+    url = f"{API_BASE}{endpoint}" if endpoint.startswith("/") else endpoint
+    resp = requests.get(url, headers=api_headers(token), params=params)
+    if resp.status_code == 401:
+        print("Error: invalid Discogs token. Delete ~/.discogs_token and re-run.")
+        sys.exit(1)
+    if resp.status_code == 429:
+        print("  Rate limited. Waiting 60s...")
+        time.sleep(60)
+        return api_get(endpoint, token, params, _retries)
+    if resp.status_code >= 500 and _retries > 0:
+        print(f"  Server error {resp.status_code}, retrying in 3s...")
+        time.sleep(3)
+        return api_get(endpoint, token, params, _retries - 1)
+    if resp.status_code != 200:
+        print(f"  API error {resp.status_code}: {endpoint}")
+        return None
+    return resp.json()
+
+
+def get_username(token):
+    """Get the authenticated user's username."""
+    data = api_get("/oauth/identity", token)
+    if not data:
+        print("Error: could not fetch identity. Check your token.")
+        sys.exit(1)
+    return data["username"]
+
+
+# === Collection cache ===
+
+CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".collection_cache.json")
+
+
+def save_cache(collection):
+    """Save collection to local JSON cache."""
+    with open(CACHE_PATH, 'w') as f:
+        json.dump(collection, f)
+
+
+def load_cache():
+    """Load collection from local JSON cache. Returns list or None."""
+    if not os.path.exists(CACHE_PATH):
+        return None
+    try:
+        with open(CACHE_PATH) as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+# === Collection loading ===
+
+def fetch_collection_pages(token, username, max_pages=None, quiet=False):
+    """Fetch collection pages from Discogs API. Returns list of dicts."""
+    collection = []
+    page = 1
+    total_items = None
+
+    while True:
+        if max_pages and page > max_pages:
+            break
+
+        data = api_get(
+            f"/users/{username}/collection/folders/0/releases",
+            token,
+            params={"per_page": 100, "sort": "added", "sort_order": "desc", "page": page},
+        )
+        if not data:
+            break
+
+        pagination = data.get("pagination", {})
+        total_pages = pagination.get("pages", 1)
+        if total_items is None:
+            total_items = pagination.get("items", 0)
+
+        for item in data.get("releases", []):
+            info = item.get("basic_information", {})
+            artists = info.get("artists", [])
+            labels = info.get("labels", [])
+            collection.append({
+                "release_id": info.get("id"),
+                "artist": artists[0]["name"] if artists else "Unknown",
+                "title": info.get("title", ""),
+                "label": labels[0]["name"] if labels else "",
+                "year": info.get("year", ""),
+                "instance_id": item.get("instance_id"),
+                "folder_id": item.get("folder_id", 0),
+            })
+
+        # Progress bar (skip in quiet mode, e.g. during interactive refresh)
+        if not quiet and total_items and total_items > 0:
+            pct = len(collection) / total_items
+            bar_w = 30
+            filled = int(bar_w * pct)
+            bar = "█" * filled + "░" * (bar_w - filled)
+            sys.stdout.write(f"\r  {bar} {len(collection)}/{total_items} releases")
+            sys.stdout.flush()
+
+        if page >= total_pages:
+            break
+
+        page += 1
+        time.sleep(1)  # rate limit
+
+    if not quiet and total_items and total_items > 0:
+        sys.stdout.write("\n")
+    return collection
+
+
+def get_collection_size(token, username):
+    """Quick check: how many items does the API say are in the collection?"""
+    data = api_get(
+        f"/users/{username}/collection/folders/0/releases",
+        token,
+        params={"per_page": 1, "page": 1},
+    )
+    if data:
+        return data.get("pagination", {}).get("items", 0)
+    return 0
+
+
+def load_collection(token, username):
+    """Load collection: use cache if available, refresh page 1 for new additions."""
+    cached = load_cache()
+    if cached:
+        # Verify cache is reasonably complete (not a partial save from a failed load)
+        api_total = get_collection_size(token, username)
+        if api_total and len(cached) < api_total - 100:
+            print(f"  Cache has {len(cached)} but collection has {api_total} — re-fetching...")
+            collection = fetch_collection_pages(token, username)
+            save_cache(collection)
+            return collection
+
+        print(f"  Cache: {len(cached)} releases")
+        print("  Checking for new additions...")
+        page1 = fetch_collection_pages(token, username, max_pages=1)
+        cached_ids = {r["release_id"] for r in cached}
+        new_records = [r for r in page1 if r["release_id"] not in cached_ids]
+        if new_records:
+            cached = new_records + cached
+            save_cache(cached)
+            print(f"  +{len(new_records)} new → {len(cached)} total")
+        else:
+            print(f"  Up to date.")
+        return cached
+
+    # No cache — full fetch
+    print("  First run, fetching full collection...")
+    collection = fetch_collection_pages(token, username)
+    save_cache(collection)
+    return collection
+
+
+def refresh_collection(token, username, existing):
+    """Re-fetch page 1 and merge new records into the existing collection."""
+    page1 = fetch_collection_pages(token, username, max_pages=1, quiet=True)
+    existing_ids = {r["release_id"] for r in existing}
+    new_records = [r for r in page1 if r["release_id"] not in existing_ids]
+    if new_records:
+        result = new_records + existing
+        save_cache(result)
+        return result
+    return existing
+
+
+# === Field definitions (cached) ===
+
+_field_cache = None
+
+def get_field_definitions(token, username):
+    """Fetch and cache collection custom field definitions."""
+    global _field_cache
+    if _field_cache is not None:
+        return _field_cache
+
+    data = api_get(f"/users/{username}/collection/fields", token)
+    if not data:
+        _field_cache = {}
+        return _field_cache
+
+    # Map field_id → field name
+    _field_cache = {}
+    for field in data.get("fields", []):
+        _field_cache[field["id"]] = field["name"]
+    return _field_cache
+
+
+# === Fetch release details ===
+
+def fetch_release_details(release_id, token):
+    """Fetch country and styles from Discogs release endpoint."""
+    data = api_get(f"/releases/{release_id}", token)
+    if not data:
+        return "N/A", "N/A"
+    country = data.get("country", "N/A")
+    styles = data.get("styles", [])[:3]
+    return country, ", ".join(styles) if styles else "N/A"
+
+
+def fetch_instance_notes(username, folder_id, release_id, instance_id, token):
+    """Fetch collection notes for a specific release instance."""
+    data = api_get(
+        f"/users/{username}/collection/folders/{folder_id}/releases/{release_id}/instances/{instance_id}",
+        token,
+    )
+    if not data:
+        return {}
+    # Return dict of field_id → value
+    notes = {}
+    for note in data.get("notes", []):
+        fid = note.get("field_id")
+        val = note.get("value", "")
+        if fid is not None and val:
+            notes[fid] = val
+    return notes
+
+
+# === Utility functions (from print_labels.py) ===
+
+def clean_name(text):
+    """Remove trailing (number) from artist/label names. e.g. 'Artist (2)' -> 'Artist'"""
+    if not text:
+        return text
+    return re.sub(r'\s*\(\d{1,2}\)\s*$', '', str(text)).strip()
+
+
+def format_collection_notes(text):
+    """Format collection notes: strip URLs, add line breaks before track identifiers."""
+    if not text:
+        return text
+    text = str(text)
+    text = re.sub(r'http\S+', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    # Line break before track identifiers: A1 A2 B1 B2 ... or bare A B C D
+    text = re.sub(r'(?<!\n)\s+(?=[A-D]\d)', '\n', text)
+    text = re.sub(r'(?<!\n)\s+(?=[A-D](?:\s|$))', '\n', text)
+    return text
+
+
+def validate_release_id(input_str):
+    """Validate input as a release ID or Discogs URL. Returns int or None."""
+    input_str = input_str.strip()
+    url_match = re.search(
+        r'https?://(?:www\.)?discogs\.com/(?:[^/]+/)*release/(\d+)(?:-[^/]*)?',
+        input_str,
+    )
+    if url_match:
+        return int(url_match.group(1))
+    try:
+        return int(input_str)
+    except ValueError:
+        return None
+
+
+# === Build label data ===
+
+def build_label_data(record, token, username):
+    """Fetch API details and build label-ready dict for a collection record."""
+    release_id = record["release_id"]
+    artist = clean_name(record["artist"])
+    title = re.sub(r'12["\']', '', record["title"]).strip()
+    label = clean_name(str(record["label"]).split(",")[0].strip())
+    year = record["year"]
+
+    # Fetch release details (country, styles)
+    country, styles_str = fetch_release_details(release_id, token)
+
+    # Fetch instance notes
+    fields = get_field_definitions(token, username)
+    notes_dict = fetch_instance_notes(
+        username, record["folder_id"], release_id, record["instance_id"], token,
+    )
+
+    # Map field names to values
+    collection_note = ""
+    collection_style = ""
+    for fid, value in notes_dict.items():
+        field_name = fields.get(fid, "").lower()
+        if "notes" in field_name:
+            collection_note = format_collection_notes(value)
+        elif "genre" in field_name or "style" in field_name:
+            collection_style = value
+
+    return {
+        "Release ID": release_id,
+        "Year": year,
+        "Country": country,
+        "Artist - Title": f"{artist} - {title}",
+        "Label(s)": label,
+        "Collection Note": collection_note,
+        "Collection Style": collection_style,
+        "Style(s)": styles_str,
+    }
+
+
+# === Interactive search & selection ===
+
+def search_collection(query, collection, max_results=5):
+    """Search collection list by artist + title + label (multi-word, any order)."""
+    words = query.lower().split()
+    if not words:
+        return []
+    results = []
+    for rec in collection:
+        combined = f"{rec['artist']} {rec['title']} {rec['label']}".lower()
+        if all(w in combined for w in words):
+            results.append(rec)
+            if len(results) >= max_results:
+                break
+    return results
+
+
+def _getch():
+    """Read a single character from stdin in raw mode."""
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == '\x1b':
+            ch2 = sys.stdin.read(1)
+            ch3 = sys.stdin.read(1)
+            return '\x1b' + ch2 + ch3
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return ch
+
+
+def get_release_ids(collection, token, username):
+    """Interactive input with live search. Returns list of collection record dicts."""
+    selected = []
+    selected_ids = set()
+    buf = ""
+    matches = []
+    status_msg = ""
+
+    def _write(s):
+        sys.stdout.write(s)
+        sys.stdout.flush()
+
+    def _has_letters():
+        return any(c.isalpha() for c in buf)
+
+    def _redraw():
+        nonlocal matches
+        _write(f"\r\033[J")
+
+        if status_msg:
+            _write(f"  {status_msg}\n")
+
+        count = f"[{len(selected)} selected] " if selected else ""
+        _write(f"{count}> {buf}")
+
+        results = []
+        if _has_letters():
+            matches = search_collection(buf, collection, 5)
+            for i, r in enumerate(matches):
+                rid = r["release_id"]
+                added = " *" if rid in selected_ids else ""
+                results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}")
+        else:
+            matches = []
+
+        if results:
+            _write("\n")
+            for line in results:
+                _write(f"  {line}\n")
+            _write(f"\033[{len(results) + 1}A")
+            count = f"[{len(selected)} selected] " if selected else ""
+            _write(f"\r{count}> {buf}")
+
+        sys.stdout.flush()
+
+    print("\nType to search (artist/title/label), or paste release IDs/URLs.")
+    print("Press 0-4 to pick a search result. Ctrl+R to refresh collection.")
+    print("Enter on empty line to finish.\n")
+    _redraw()
+
+    while True:
+        ch = _getch()
+
+        # Ctrl+C
+        if ch == '\x03':
+            _write("\r\033[J\n")
+            raise KeyboardInterrupt
+
+        # Ctrl+U — clear line
+        if ch == '\x15':
+            buf = ""
+            status_msg = ""
+            _redraw()
+            continue
+
+        # Ctrl+R → refresh collection
+        if ch == '\x12':
+            _write("\r\033[J")
+            _write("  Refreshing collection (page 1)...")
+            sys.stdout.flush()
+            refreshed = refresh_collection(token, username, collection)
+            collection.clear()
+            collection.extend(refreshed)
+            status_msg = f"Refreshed — {len(collection)} releases"
+            _redraw()
+            continue
+
+        # Enter
+        if ch in ('\r', '\n'):
+            if not buf:
+                if selected:
+                    _write("\r\033[J\n")
+                    break
+                status_msg = "Select at least one release."
+                _redraw()
+                continue
+
+            # Try as release ID or URL
+            rid = validate_release_id(buf)
+            if rid is not None:
+                if rid not in selected_ids:
+                    # Find in collection
+                    rec = next((r for r in collection if r["release_id"] == rid), None)
+                    if rec:
+                        selected.append(rec)
+                        selected_ids.add(rid)
+                        status_msg = f"+ {rec['artist']} - {rec['title']}"
+                    else:
+                        status_msg = f"Release {rid} not found in collection."
+                else:
+                    status_msg = f"(already added: {rid})"
+            else:
+                status_msg = f"'{buf}' — not a valid ID. Type text to search."
+
+            buf = ""
+            _redraw()
+            continue
+
+        # Backspace
+        if ch in ('\x7f', '\b'):
+            buf = buf[:-1]
+            status_msg = ""
+            _redraw()
+            continue
+
+        # Ignore escape sequences
+        if ch.startswith('\x1b'):
+            continue
+
+        # Ignore non-printable
+        if not ch.isprintable():
+            continue
+
+        # Digit 0-4 while search results showing → instant select
+        if _has_letters() and matches and ch.isdigit():
+            idx = int(ch)
+            if 0 <= idx < len(matches):
+                r = matches[idx]
+                rid = r["release_id"]
+                if rid not in selected_ids:
+                    selected.append(r)
+                    selected_ids.add(rid)
+                    status_msg = f"+ {r['artist']} - {r['title']}"
+                else:
+                    status_msg = f"(already added: {r['artist']} - {r['title']})"
+                buf = ""
+                _redraw()
+                continue
+
+        # Normal character
+        buf += ch
+        status_msg = ""
+        _redraw()
+
+    return selected
+
+
+# === Preview ===
+
+def create_preview(label_files, output_path):
+    """Create a grid/contact sheet image tiling all label PNGs."""
+    if not label_files:
+        return
+
+    cols = 2
+    rows = math.ceil(len(label_files) / cols)
+
+    thumb_w, thumb_h = 384, 230
+    caption_h = 24
+    padding = 12
+    cell_w = thumb_w + padding
+    cell_h = thumb_h + caption_h + padding
+
+    grid_w = cols * cell_w + padding
+    grid_h = rows * cell_h + padding
+
+    grid = Image.new('RGB', (grid_w, grid_h), (240, 240, 240))
+    draw = ImageDraw.Draw(grid)
+
+    try:
+        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 14, index=0)
+    except Exception:
+        font = ImageFont.load_default()
+
+    for idx, (label_idx, caption, filepath) in enumerate(label_files):
+        col = idx % cols
+        row = idx // cols
+        x = padding + col * cell_w
+        y = padding + row * cell_h
+
+        try:
+            img = Image.open(filepath)
+            img = img.resize((thumb_w, thumb_h), Image.LANCZOS)
+            grid.paste(img, (x, y))
+        except Exception as e:
+            print(f"  Warning: could not load {filepath}: {e}")
+
+        label_text = f"[{label_idx}] {caption}"
+        if len(label_text) > 50:
+            label_text = label_text[:47] + "..."
+        draw.text((x, y + thumb_h + 4), label_text, fill=(0, 0, 0), font=font)
+
+    grid.save(output_path, 'PNG')
+    print(f"Preview saved: {output_path}")
+    return output_path
+
+
+# === Print (single BLE connection for all labels) ===
+
+def resize_for_printer(src_path):
+    """Resize 768x460 label → 384x230 for the B1 printer. Returns PIL Image."""
+    img = Image.open(src_path)
+    if img.size == (LABEL_WIDTH, LABEL_HEIGHT):
+        return img
+    return img.resize((LABEL_WIDTH, LABEL_HEIGHT), Image.LANCZOS)
+
+
+async def _print_all(label_files):
+    """Connect once, print all labels sequentially, disconnect."""
+    from nimmy.bluetooth import find_device
+    from nimmy.printer import PrinterClient
+
+    total = len(label_files)
+
+    print("  Scanning for printer...")
+    device = await find_device("b1")
+    printer = PrinterClient(device)
+
+    await printer.connect()
+    if not printer.transport.client or not printer.transport.client.is_connected:
+        print("  Error: could not connect to printer.")
+        return False
+    if not printer.char_uuid:
+        await printer.find_characteristics()
+
+    print(f"  Connected to {device.name}")
+
+    # Send a heartbeat to let the printer settle before first print
+    try:
+        await printer.heartbeat()
+        await asyncio.sleep(0.5)
+    except Exception:
+        pass
+
+    try:
+        for i, (_, caption, filepath) in enumerate(label_files):
+            print(f"  [{i+1}/{total}] {caption}")
+            img = resize_for_printer(filepath)
+            await printer.print_image(img, density=3)
+            if i < total - 1:
+                await asyncio.sleep(0.5)
+    finally:
+        await printer.disconnect()
+        print(f"  Disconnected.")
+
+    return True
+
+
+def print_labels(label_files):
+    """Print all labels over a single Bluetooth connection."""
+    total = len(label_files)
+    print(f"\nPrinting {total} label(s)...\n")
+
+    ok = asyncio.run(_print_all(label_files))
+    if ok:
+        print("\nPrinting complete!")
+    else:
+        print("\nPrint failed. Check Bluetooth connection.")
+        retry = input("Retry? (yes/no): ").strip().lower()
+        if retry == 'yes':
+            ok = asyncio.run(_print_all(label_files))
+            if ok:
+                print("\nPrinting complete!")
+            else:
+                print("\nStill failing. Labels saved to disk.")
+
+
+# === Main flow ===
+
+def main():
+    print("=" * 60)
+    print("  DISCOGS LABEL PRINTER (API)")
+    print("=" * 60)
+
+    # 1. Token
+    token = load_token()
+
+    # 2. Username
+    print("\nAuthenticating...")
+    username = get_username(token)
+    print(f"  Logged in as: {username}")
+
+    # 3. Load collection (cached locally, refreshes page 1 for new additions)
+    print("\nLoading collection...")
+    collection = load_collection(token, username)
+
+    batch = 0
+    current_date = datetime.now().strftime('%Y-%m-%d')
+    labels_dir = os.path.join('labels', f'labels-{current_date}')
+    os.makedirs(labels_dir, exist_ok=True)
+
+    while True:
+        # 4. Interactive search & select
+        selected_records = get_release_ids(collection, token, username)
+        print(f"\n{len(selected_records)} release(s) to process.")
+
+        again = ''
+        while True:
+            # 5. Fetch details for each selected release
+            print("\nFetching release details from Discogs API...")
+            data_list = []
+            for i, rec in enumerate(selected_records):
+                print(f"  [{i+1}/{len(selected_records)}] Fetching {rec['artist']} - {rec['title']}...")
+                data_list.append(build_label_data(rec, token, username))
+
+            if not data_list:
+                print("\nNo releases to process.")
+                break
+
+            # 6. Generate label PNGs
+            offset = batch * 100  # avoid filename collisions between batches
+            print(f"\nGenerating {len(data_list)} label(s) in {labels_dir}/...")
+            label_files = []
+            for i, record in enumerate(data_list):
+                idx = offset + i
+                artist_title = record.get('Artist - Title', f'record_{i}')
+                safe_name = "".join(c if c.isalnum() else '_' for c in artist_title)[:40].strip('_')
+                filename = os.path.join(labels_dir, f"label_{idx:02d}_{safe_name}.png")
+                generate_label(record, filename)
+                label_files.append((i, artist_title, filename))
+                print(f"  {filename}")
+
+            # 7. Preview
+            preview_path = os.path.join(labels_dir, 'preview.png')
+            create_preview(label_files, preview_path)
+            subprocess.run(["open", preview_path])
+
+            # 8. Print selection
+            print("\n" + "=" * 60)
+            print("LABELS READY")
+            print("=" * 60)
+            for idx, caption, _ in label_files:
+                print(f"  [{idx}] {caption}")
+            print("=" * 60)
+
+            print("\nPrint labels?")
+            print("  'all'          — print all")
+            print("  '0 2 3'        — print specific labels by index")
+            print("  Enter / 'none' — skip printing")
+
+            selection = input("\n> ").strip().lower()
+
+            if not selection or selection == 'none':
+                print("Printing skipped. Labels saved in:", labels_dir)
+            elif selection == 'all':
+                print_labels(label_files)
+            else:
+                try:
+                    indices = [int(x) for x in selection.split()]
+                    to_print = [lf for lf in label_files if lf[0] in indices]
+                    if to_print:
+                        for _, caption, _ in to_print:
+                            print(f"  Selected: {caption}")
+                        print_labels(to_print)
+                    else:
+                        print("No valid indices. Skipping printing.")
+                except ValueError:
+                    print("Invalid input. Skipping printing.")
+
+            batch += 1
+
+            # Reprint or move on
+            print("\n" + "-" * 60)
+            print("  'reprint'      — re-fetch & reprint same records")
+            print("  Enter / 'yes'  — select new labels")
+            print("  'q'            — quit")
+            again = input("\n> ").strip().lower()
+            if again == 'reprint':
+                print("\nRe-fetching same records...")
+                continue
+            elif again in ('q', 'quit'):
+                break
+            else:
+                break  # break inner loop → back to search/select
+
+        if again in ('q', 'quit'):
+            break
+        print()
+
+    print("\nDone!")
+
+
+if __name__ == "__main__":
+    main()
