@@ -117,17 +117,21 @@ render_frame("03_edit_panel.png", "discogs_niimbot — edit panel", [
     [("  Pick a field (1-2), or Enter to go back: ", FG), ("_", BOLD_FG, True)],
 ])
 
-# ---- Frame 4: notes multi-line editor ----
-render_frame("04_notes_editor.png", "discogs_niimbot — notes editor", [
+# ---- Frame 4: notes append-first editor ----
+render_frame("04_notes_editor.png", "discogs_niimbot — notes editor (append mode)", [
     None,
     [("  Edit: Floating Points — Crush", FG, True)],
     None,
-    [("  Notes — Enter: newline · Ctrl+S: save · Ctrl+C: cancel", DIM)],
-    [("  " + "─" * 56, DIM)],
-    [("  > B2 'Last Bloom' is the standout track", FG)],
-    [("  | A1 has a long ambient intro — drop the needle late", FG)],
-    [("  | Pressed at Pallas, very quiet vinyl_", BOLD_FG, True)],
-    [("  " + "─" * 56, DIM)],
+    [("  Notes — ", DIM), ("[APPEND]", CYAN, True),
+     ("  Enter: newline · Ctrl+S: save · Ctrl+R: replace mode · Ctrl+C: cancel", DIM)],
+    [("  " + "─" * 70, DIM)],
+    [("  Current notes:", DIM)],
+    [("  │ B2 'Last Bloom' is the standout track", DIM)],
+    [("  │ A1 has a long ambient intro", DIM)],
+    [("  " + "─" * 70, DIM)],
+    [("  Add to notes:", DIM)],
+    [("  > Listened on the Linn — pressing is dead quiet_", BOLD_FG, True)],
+    [("  " + "─" * 70, DIM)],
 ])
 
 # ---- Frame 5: genre autocomplete ----
