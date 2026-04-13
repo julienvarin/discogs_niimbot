@@ -146,6 +146,15 @@ def fetch_collection_pages(token, username, max_pages=None, quiet=False):
             info = item.get("basic_information", {})
             artists = info.get("artists", [])
             labels = info.get("labels", [])
+            # The folder-releases endpoint already returns custom-field values
+            # for each instance under "notes" — capture them so we don't need
+            # a separate /instances/{id} GET later, and so the editor has
+            # current values available offline.
+            fields_map = {}
+            for note in item.get("notes", []) or []:
+                fid = note.get("field_id")
+                if fid is not None:
+                    fields_map[str(fid)] = note.get("value", "")
             collection.append({
                 "release_id": info.get("id"),
                 "artist": artists[0]["name"] if artists else "Unknown",
@@ -154,6 +163,7 @@ def fetch_collection_pages(token, username, max_pages=None, quiet=False):
                 "year": info.get("year", ""),
                 "instance_id": item.get("instance_id"),
                 "folder_id": item.get("folder_id", 0),
+                "collection_fields": fields_map,
             })
 
         # Progress bar (skip in quiet mode, e.g. during interactive refresh)
@@ -234,10 +244,15 @@ def refresh_collection(token, username, existing):
 
 # === Field definitions (cached) ===
 
-_field_cache = None
+_field_cache = None  # {field_id: {"name", "type", "options"}}
 
 def get_field_definitions(token, username):
-    """Fetch and cache collection custom field definitions."""
+    """Fetch and cache collection custom field definitions.
+
+    Returns a dict keyed by field_id with {"name", "type", "options"}. The
+    field_id keys are ints (matching what Discogs returns in the per-instance
+    notes payload).
+    """
     global _field_cache
     if _field_cache is not None:
         return _field_cache
@@ -247,11 +262,80 @@ def get_field_definitions(token, username):
         _field_cache = {}
         return _field_cache
 
-    # Map field_id → field name
     _field_cache = {}
     for field in data.get("fields", []):
-        _field_cache[field["id"]] = field["name"]
+        _field_cache[field["id"]] = {
+            "name": field.get("name", ""),
+            "type": field.get("type", "textarea"),
+            "options": field.get("options", []) or [],
+        }
     return _field_cache
+
+
+def find_field_id(fields, *keywords):
+    """Return the first field_id whose name (lowercased) contains any keyword."""
+    for fid, meta in fields.items():
+        name = meta["name"].lower()
+        if any(k in name for k in keywords):
+            return fid
+    return None
+
+
+def gather_genre_pool(collection, genre_field_id):
+    """Build a sorted unique list of past genre/style values across the cache.
+
+    Splits comma-separated values so 'Electronic, Ambient' contributes both
+    'Electronic' and 'Ambient' to the autocomplete pool.
+    """
+    if genre_field_id is None:
+        return []
+    seen = {}
+    key = str(genre_field_id)
+    for rec in collection:
+        raw = (rec.get("collection_fields") or {}).get(key, "")
+        if not raw:
+            continue
+        for part in str(raw).split(","):
+            p = part.strip()
+            if not p:
+                continue
+            seen.setdefault(p.lower(), p)
+    return sorted(seen.values(), key=str.lower)
+
+
+# === Discogs write helpers ===
+
+def update_field_value(token, username, folder_id, release_id, instance_id, field_id, value):
+    """POST a new value to a single collection field. Returns True on success.
+
+    Note: the Discogs API cannot actually clear a field — empty/null values
+    are silently ignored. Callers should refuse empty input rather than
+    pretend a clear succeeded.
+    """
+    url = (
+        f"{API_BASE}/users/{username}/collection/folders/{folder_id}"
+        f"/releases/{release_id}/instances/{instance_id}/fields/{field_id}"
+    )
+    headers = api_headers(token)
+    headers["Content-Type"] = "application/json"
+    resp = requests.post(url, headers=headers, json={"value": value})
+    if resp.status_code == 429:
+        time.sleep(60)
+        return update_field_value(token, username, folder_id, release_id, instance_id, field_id, value)
+    if resp.status_code in (200, 201, 204):
+        return True
+    if resp.status_code in (401, 403):
+        print(f"  Discogs rejected the write ({resp.status_code}): your token must belong to '{username}'.")
+    else:
+        print(f"  Discogs write error {resp.status_code}: {resp.text[:200]}")
+    return False
+
+
+def _normalize_newlines(text):
+    """Collapse \\r\\n and bare \\r to \\n so the editor renders cleanly."""
+    if not text:
+        return text or ""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 # === Fetch release details ===
@@ -334,17 +418,24 @@ def build_label_data(record, token, username):
     # Fetch release details (country, styles)
     country, styles_str = fetch_release_details(release_id, token)
 
-    # Fetch instance notes
+    # Field values: prefer the cached values captured at collection-load time
+    # (the folder-releases endpoint already returns them). Only fall back to
+    # a per-instance GET if the cache predates the field-cache feature.
     fields = get_field_definitions(token, username)
-    notes_dict = fetch_instance_notes(
-        username, record["folder_id"], release_id, record["instance_id"], token,
-    )
+    cached_fields = record.get("collection_fields")
+    if cached_fields is None:
+        notes_dict = fetch_instance_notes(
+            username, record["folder_id"], release_id, record["instance_id"], token,
+        )
+    else:
+        notes_dict = {int(k): v for k, v in cached_fields.items()}
 
     # Map field names to values
     collection_note = ""
     collection_style = ""
     for fid, value in notes_dict.items():
-        field_name = fields.get(fid, "").lower()
+        meta = fields.get(fid)
+        field_name = (meta["name"] if meta else "").lower()
         if "notes" in field_name:
             collection_note = format_collection_notes(value)
         elif "genre" in field_name or "style" in field_name:
@@ -360,6 +451,346 @@ def build_label_data(record, token, username):
         "Collection Style": collection_style,
         "Style(s)": styles_str,
     }
+
+
+# === Inline field editor ===
+
+# Key codes used by the editor loops
+_KEY_CTRL_C = '\x03'
+_KEY_CTRL_D = '\x04'
+_KEY_CTRL_R = '\x12'
+_KEY_CTRL_S = '\x13'
+_KEY_TAB    = '\t'
+_KEY_ENTER  = ('\r', '\n')
+_KEY_BS     = ('\x7f', '\b')
+
+
+def _ansi_clear_below():
+    """Clear from cursor to end of screen."""
+    sys.stdout.write("\033[J")
+
+
+def _edit_notes(current):
+    """Append-first multi-line editor for the Notes field.
+
+    Existing notes are shown as read-only context above the input buffer.
+    Anything you type goes into a fresh buffer; on save it is *appended* to
+    the existing notes (separated by a newline) — so the natural flow is to
+    add to your collection notes, not overwrite them. Ctrl+R explicitly
+    switches to replace mode, in which the buffer is pre-filled with the
+    existing value and replaces it on save.
+
+    Controls:
+      - Enter         insert newline
+      - Ctrl+S        save (append in append-mode, overwrite in replace-mode)
+      - Ctrl+R        toggle replace mode (loads existing notes into buffer)
+      - Ctrl+C        cancel & return None
+      - Backspace     delete previous char (handles newlines)
+
+    Returns the new string (full new field value), or None if cancelled.
+    """
+    current = _normalize_newlines(current or "")
+    has_existing = bool(current.strip())
+    replace_mode = False
+    buf = ""
+    MAX_CONTEXT_LINES = 6  # truncate the read-only "Current notes:" block
+
+    def render():
+        sys.stdout.write("\r\033[J")
+        mode_label = "REPLACE" if replace_mode else ("APPEND" if has_existing else "NEW")
+        mode_color = "\033[33m" if replace_mode else "\033[36m"
+        sys.stdout.write(
+            "  \033[2mNotes — \033[0m"
+            f"{mode_color}[{mode_label}]\033[0m"
+            "  \033[2mEnter: newline · Ctrl+S: save · "
+            f"{'Ctrl+R: append mode' if replace_mode else 'Ctrl+R: replace mode'}"
+            " · Ctrl+C: cancel\033[0m\n"
+        )
+        sys.stdout.write("  \033[2m" + "─" * 70 + "\033[0m\n")
+        # Read-only context block: show existing notes when appending so the
+        # user knows what they're adding to.
+        if has_existing and not replace_mode:
+            sys.stdout.write("  \033[2mCurrent notes:\033[0m\n")
+            ctx_lines = current.split("\n")
+            if len(ctx_lines) > MAX_CONTEXT_LINES:
+                hidden = len(ctx_lines) - MAX_CONTEXT_LINES
+                sys.stdout.write(f"  \033[2m│ … ({hidden} earlier line{'s' if hidden != 1 else ''})\033[0m\n")
+                ctx_lines = ctx_lines[-MAX_CONTEXT_LINES:]
+            for ln in ctx_lines:
+                sys.stdout.write(f"  \033[2m│ {ln}\033[0m\n")
+            sys.stdout.write("  \033[2m" + "─" * 70 + "\033[0m\n")
+            sys.stdout.write("  \033[2mAdd to notes:\033[0m\n")
+        # Editable buffer
+        lines = buf.split("\n") if buf else [""]
+        for i, ln in enumerate(lines):
+            prefix = "  > " if i == 0 else "  | "
+            sys.stdout.write(prefix + ln + "\n")
+        sys.stdout.write("  \033[2m" + "─" * 70 + "\033[0m")
+        sys.stdout.flush()
+
+    render()
+    while True:
+        ch = _getch()
+        if ch == _KEY_CTRL_C:
+            sys.stdout.write("\n")
+            return None
+        if ch == _KEY_CTRL_S:
+            sys.stdout.write("\n")
+            if not buf.strip():
+                return None  # nothing typed → treat as cancel
+            if replace_mode or not has_existing:
+                return buf
+            # Append mode: join existing + new with a single newline separator
+            sep = "" if current.endswith("\n") else "\n"
+            return current + sep + buf
+        if ch == _KEY_CTRL_R:
+            # Toggle between replace and append modes. Only meaningful when
+            # there's actually existing content to replace; otherwise it's a
+            # no-op (we're already in "NEW" mode).
+            if not has_existing:
+                continue
+            replace_mode = not replace_mode
+            if replace_mode:
+                buf = current
+            else:
+                buf = ""
+            render()
+            continue
+        if ch in _KEY_ENTER:
+            buf += "\n"
+            render()
+            continue
+        if ch in _KEY_BS:
+            buf = buf[:-1]
+            render()
+            continue
+        if ch.startswith('\x1b'):
+            continue
+        if not ch.isprintable():
+            continue
+        buf += ch
+        render()
+
+
+def _autocomplete_matches(buf, pool, max_n=6):
+    """Return autocomplete suggestions for the current trailing segment of buf.
+
+    Multi-genre support: we autocomplete the segment after the last comma so
+    'Electronic, ambi' suggests 'Ambient' to append.
+    """
+    if "," in buf:
+        prefix, _, tail = buf.rpartition(",")
+        seg = tail.lstrip()
+    else:
+        prefix, seg = "", buf
+    seg_l = seg.lower()
+    matches = []
+    for genre in pool:
+        if seg_l and genre.lower().startswith(seg_l):
+            matches.append(genre)
+            if len(matches) >= max_n:
+                break
+    if not matches and seg_l:
+        # fall back to substring match
+        for genre in pool:
+            if seg_l in genre.lower():
+                matches.append(genre)
+                if len(matches) >= max_n:
+                    break
+    return prefix, seg, matches
+
+
+def _apply_completion(buf, completion):
+    """Replace the trailing segment of buf with `completion` and a comma+space.
+
+    Skips the insertion if the completion is already present (case-insensitive)
+    in any earlier comma segment, so tab-completing twice doesn't yield
+    'Electronic, Ambient, Ambient'.
+    """
+    if "," in buf:
+        prefix, _, _ = buf.rpartition(",")
+        # Dedupe: if completion already exists in the prefix segments, leave
+        # the buffer alone (just normalise the trailing segment to empty).
+        existing = {p.strip().lower() for p in prefix.split(",") if p.strip()}
+        if completion.lower() in existing:
+            return prefix.rstrip(", ") + ", "
+        return prefix.rstrip(", ") + f", {completion}"
+    return completion
+
+
+def _edit_genre(current, pool):
+    """Typeahead editor for the Genre/Style field.
+
+    Controls:
+      - Tab           accept first suggestion (and start a new comma segment)
+      - 1..6          accept suggestion at that index
+      - Enter         save current buffer as-is
+      - Ctrl+C        cancel
+      - Backspace     delete previous char
+    """
+    buf = current or ""
+
+    def render():
+        sys.stdout.write("\r\033[J")
+        sys.stdout.write("  \033[2mGenre/Style — Tab: complete · 1-6: pick · Enter: save · Ctrl+C: cancel\033[0m\n")
+        sys.stdout.write("  \033[2m" + "─" * 70 + "\033[0m\n")
+        sys.stdout.write("  > " + buf)
+        prefix, seg, matches = _autocomplete_matches(buf, pool)
+        if matches:
+            sys.stdout.write("\n")
+            for i, m in enumerate(matches):
+                # highlight the matched prefix
+                if seg and m.lower().startswith(seg.lower()):
+                    head, tail = m[:len(seg)], m[len(seg):]
+                    rendered = f"\033[1m{head}\033[0m{tail}"
+                else:
+                    rendered = m
+                sys.stdout.write(f"    [{i+1}] {rendered}\n")
+            # Move cursor back up to the input line
+            sys.stdout.write(f"\033[{len(matches) + 1}A\r")
+            sys.stdout.write("  > " + buf)
+        sys.stdout.flush()
+
+    render()
+    while True:
+        ch = _getch()
+        if ch == _KEY_CTRL_C:
+            sys.stdout.write("\n")
+            return None
+        if ch in _KEY_ENTER:
+            sys.stdout.write("\n")
+            return buf
+        if ch == _KEY_TAB:
+            _, _, matches = _autocomplete_matches(buf, pool)
+            if matches:
+                buf = _apply_completion(buf, matches[0])
+            render()
+            continue
+        if ch in _KEY_BS:
+            buf = buf[:-1]
+            render()
+            continue
+        if ch.isdigit() and ch != '0':
+            idx = int(ch) - 1
+            _, _, matches = _autocomplete_matches(buf, pool)
+            if 0 <= idx < len(matches):
+                buf = _apply_completion(buf, matches[idx])
+                render()
+                continue
+        if ch.startswith('\x1b'):
+            continue
+        if not ch.isprintable():
+            continue
+        buf += ch
+        render()
+
+
+def edit_record_fields(record, token, username, collection):
+    """Inline edit panel for a single collection record.
+
+    Lets the user edit the Collection Notes and Collection Genre/Style fields,
+    POSTs the changes back to Discogs in place (no delete/re-add), and patches
+    both the in-memory record and the on-disk collection cache.
+    """
+    fields = get_field_definitions(token, username)
+    notes_fid = find_field_id(fields, "notes")
+    genre_fid = find_field_id(fields, "genre", "style")
+
+    if notes_fid is None and genre_fid is None:
+        sys.stdout.write("  No editable Notes or Genre fields found in your Discogs collection.\n")
+        return
+
+    cached = record.setdefault("collection_fields", {})
+    artist = clean_name(record["artist"])
+    title = record["title"]
+
+    def _label(fid):
+        meta = fields.get(fid) or {}
+        name = meta.get("name", "?")
+        return f"{name} ({meta.get('type', 'textarea')})"
+
+    while True:
+        sys.stdout.write("\r\033[J\n")
+        sys.stdout.write(f"  \033[1mEdit:\033[0m {artist} — {title}\n")
+        sys.stdout.write("  " + "─" * 56 + "\n")
+        menu = []
+        if notes_fid is not None:
+            cur = (cached.get(str(notes_fid), "") or "").replace("\n", " ⏎ ")
+            preview = (cur[:48] + "…") if len(cur) > 48 else cur
+            sys.stdout.write(f"  [1] {_label(notes_fid):<32} : {preview}\n")
+            menu.append(("notes", notes_fid))
+        if genre_fid is not None:
+            cur = cached.get(str(genre_fid), "")
+            sys.stdout.write(f"  [2] {_label(genre_fid):<32} : {cur}\n")
+            menu.append(("genre", genre_fid))
+        sys.stdout.write("  " + "─" * 56 + "\n")
+        sys.stdout.write(f"  Pick a field (1-{len(menu)}), or Enter to go back: ")
+        sys.stdout.flush()
+
+        ch = _getch()
+        if ch in _KEY_ENTER or ch == _KEY_CTRL_C:
+            sys.stdout.write("\n")
+            return
+        if not ch.isdigit():
+            continue
+        idx = int(ch) - 1
+        if not (0 <= idx < len(menu)):
+            continue
+
+        kind, fid = menu[idx]
+        sys.stdout.write(ch + "\n\n")
+
+        # Refuse to free-text-edit a dropdown field — Discogs would reject
+        # any value that's not in the predefined option list, and we don't
+        # have a dropdown picker yet. Surface the list of allowed options so
+        # the user knows what to do on the web UI.
+        meta = fields.get(fid) or {}
+        if meta.get("type") == "dropdown":
+            opts = meta.get("options") or []
+            sys.stdout.write(
+                f"  \033[33m'{meta.get('name')}' is a dropdown field — free-text edit not supported.\033[0m\n"
+            )
+            if opts:
+                sys.stdout.write("  Allowed values: " + ", ".join(opts[:8]))
+                if len(opts) > 8:
+                    sys.stdout.write(f" (+{len(opts) - 8} more)")
+                sys.stdout.write("\n")
+            sys.stdout.write("  \033[2m(set this on the Discogs web UI; a picker is on the roadmap)\033[0m\n")
+            continue
+
+        current = cached.get(str(fid), "")
+        if kind == "notes":
+            new_value = _edit_notes(current)
+        else:
+            pool = gather_genre_pool(collection, genre_fid)
+            new_value = _edit_genre(current, pool)
+
+        if new_value is None:
+            sys.stdout.write("  \033[2m(cancelled)\033[0m\n")
+            continue
+        if new_value == current:
+            sys.stdout.write("  \033[2m(no change)\033[0m\n")
+            continue
+        if not new_value.strip():
+            sys.stdout.write("  \033[33mDiscogs API can't clear a field — type a new value to overwrite.\033[0m\n")
+            continue
+
+        sys.stdout.write("  Saving to Discogs… ")
+        sys.stdout.flush()
+        ok = update_field_value(
+            token, username,
+            record["folder_id"], record["release_id"], record["instance_id"],
+            fid, new_value,
+        )
+        if ok:
+            cached[str(fid)] = new_value
+            try:
+                save_cache(collection)
+            except Exception as e:
+                sys.stdout.write(f"\n  \033[33mwarning: cache save failed: {e}\033[0m")
+            sys.stdout.write("\033[32m✓ saved\033[0m\n")
+        else:
+            sys.stdout.write("\033[31m✗ failed\033[0m\n")
 
 
 # === Interactive search & selection ===
@@ -402,6 +833,7 @@ def get_release_ids(collection, token, username):
     buf = ""
     matches = []
     status_msg = ""
+    edit_mode = False  # Ctrl+E sets this; next digit picks a match to edit
 
     def _write(s):
         sys.stdout.write(s)
@@ -417,8 +849,9 @@ def get_release_ids(collection, token, username):
         if status_msg:
             _write(f"  {status_msg}\n")
 
+        edit_hint = "[edit which? 0-4] " if edit_mode else ""
         count = f"[{len(selected)} selected] " if selected else ""
-        _write(f"{count}> {buf}")
+        _write(f"{edit_hint}{count}> {buf}")
 
         results = []
         if _has_letters():
@@ -435,14 +868,15 @@ def get_release_ids(collection, token, username):
             for line in results:
                 _write(f"  {line}\n")
             _write(f"\033[{len(results) + 1}A")
+            edit_hint = "[edit which? 0-4] " if edit_mode else ""
             count = f"[{len(selected)} selected] " if selected else ""
-            _write(f"\r{count}> {buf}")
+            _write(f"\r{edit_hint}{count}> {buf}")
 
         sys.stdout.flush()
 
     print("\nType to search (artist/title/label), or paste release IDs/URLs.")
-    print("Press 0-4 to pick a search result. Ctrl+R to refresh collection.")
-    print("Enter on empty line to finish.\n")
+    print("Press 0-4 to pick a search result. Ctrl+E then 0-4 to edit notes/genre.")
+    print("Ctrl+R to refresh collection. Enter on empty line to finish.\n")
     _redraw()
 
     while True:
@@ -457,6 +891,17 @@ def get_release_ids(collection, token, username):
         if ch == '\x15':
             buf = ""
             status_msg = ""
+            edit_mode = False
+            _redraw()
+            continue
+
+        # Ctrl+E — arm "edit next pick" mode
+        if ch == '\x05':
+            if not matches:
+                status_msg = "Search for a record first, then Ctrl+E."
+            else:
+                edit_mode = True
+                status_msg = ""
             _redraw()
             continue
 
@@ -472,8 +917,9 @@ def get_release_ids(collection, token, username):
             _redraw()
             continue
 
-        # Enter
+        # Enter — also drops out of edit-mode if armed
         if ch in ('\r', '\n'):
+            edit_mode = False
             if not buf:
                 if selected:
                     _write("\r\033[J\n")
@@ -518,11 +964,18 @@ def get_release_ids(collection, token, username):
         if not ch.isprintable():
             continue
 
-        # Digit 0-4 while search results showing → instant select
+        # Digit 0-4 while search results showing → instant select (or edit, if armed)
         if _has_letters() and matches and ch.isdigit():
             idx = int(ch)
             if 0 <= idx < len(matches):
                 r = matches[idx]
+                if edit_mode:
+                    edit_mode = False
+                    edit_record_fields(r, token, username, collection)
+                    status_msg = "Back to search."
+                    buf = ""
+                    _redraw()
+                    continue
                 rid = r["release_id"]
                 if rid not in selected_ids:
                     selected.append(r)
@@ -531,6 +984,12 @@ def get_release_ids(collection, token, username):
                 else:
                     status_msg = f"(already added: {r['artist']} - {r['title']})"
                 buf = ""
+                _redraw()
+                continue
+            # Out-of-range digit while armed → cancel edit mode, fall through
+            if edit_mode:
+                edit_mode = False
+                status_msg = "Edit cancelled (no result at that index)."
                 _redraw()
                 continue
 
