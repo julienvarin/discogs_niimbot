@@ -8,6 +8,9 @@ labels/
 
 # Runtime data
 .collection_cache.json
+.collection_cache.json.tmp
+.release_cache.json
+.release_cache.json.tmp
 .printer_state.json
 print_log.jsonl
 print_log.jsonl.tmp
