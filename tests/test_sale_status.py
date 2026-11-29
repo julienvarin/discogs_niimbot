@@ -231,5 +231,72 @@ class UiTests(unittest.TestCase):
         self.assertIn("[for sale]", out.getvalue())
 
 
+# Shape of the real collection (user's fields as returned by the API)
+REAL_FIELDS = {"fields": [
+    {"id": 1, "name": "Media Condition", "type": "dropdown", "options": ["Mint (M)", "Near Mint (NM or M-)"]},
+    {"id": 3, "name": "Notes", "type": "textarea"},
+    {"id": 4, "name": "Genre", "type": "dropdown",
+     "options": [f"G{i}" for i in range(1, 22)]},  # 21 options → 3 pages
+    {"id": 5, "name": "Tag", "type": "dropdown", "options": ["Tagged", "To list", "Listed", "Sold"]},
+    {"id": 6, "name": "Rating", "type": "dropdown", "options": ["-1", "0", "1", "2", "3", "4", "5"]},
+]}
+
+
+class RealShapeTests(unittest.TestCase):
+    def setUp(self):
+        mock.patch.object(app, "save_cache").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def test_tag_field_detected_from_options(self):
+        f = _fields(REAL_FIELDS)
+        self.assertEqual(app.find_sale_field_id(f), 5)
+
+    def test_dropdown_without_sale_options_not_detected(self):
+        f = _fields({"fields": [REAL_FIELDS["fields"][1], REAL_FIELDS["fields"][4]]})
+        self.assertIsNone(app.find_sale_field_id(f))
+
+    def test_tags_for_real_values(self):
+        f = _fields(REAL_FIELDS)
+        tag = lambda v: app.sale_status_tag(app.record_sale_status(_record({"5": v}), f))
+        self.assertIn("[to list]", tag("To list"))
+        self.assertIn("[listed]", tag("Listed"))
+        self.assertIn("[sold]", tag("Sold"))
+        for v in ("Tagged", "Done", "Y", "To do"):  # labelling states / old options
+            self.assertEqual(tag(v), "", v)
+        self.assertEqual(app.record_sale_status(_record({"5": "Done"}), f)["kind"], "other")
+
+    def test_picker_pages_through_21_options(self):
+        opts = [f"G{i}" for i in range(1, 22)]
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            with mock.patch.object(app, "_getch", side_effect=["n", "n", "3"]):
+                self.assertEqual(app._pick_option("Genre", opts), "G21")
+            with mock.patch.object(app, "_getch", side_effect=["p", "1"]):  # wraps to last page
+                self.assertEqual(app._pick_option("Genre", opts), "G19")
+            with mock.patch.object(app, "_getch", side_effect=["\x1b[C", "2"]):
+                self.assertEqual(app._pick_option("Genre", opts), "G11")
+            # opens on the page of the current value
+            with mock.patch.object(app, "_getch", side_effect=["1"]):
+                self.assertEqual(app._pick_option("Genre", opts, "G12"), "G10")
+
+    def test_picker_shows_legacy_value(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", new=out), \
+                mock.patch.object(app, "_getch", side_effect=[" "]):
+            choice = app._pick_option("Tag", ["Tagged", "To list", "Listed", "Sold"], "Done")
+        self.assertEqual(choice, "Tagged")
+        self.assertIn("no longer an option", out.getvalue())
+
+    def test_edit_panel_genre_dropdown_uses_picker(self):
+        f = _fields(REAL_FIELDS)
+        rec = _record({"4": "G1"})
+        # menu: 1 Notes, 2 Genre, 3 Tag, 4 Media Condition, 5 Rating
+        keys = ["2", "n", "5", "\r"]
+        with mock.patch.object(app, "_getch", side_effect=keys), mock.patch("sys.stdout", new=io.StringIO()), \
+                mock.patch.object(app.requests, "post", return_value=_resp(204)) as post:
+            app.edit_record_fields(rec, "tok", "me", [rec])
+        self.assertEqual(post.call_args.args[0].rsplit("/", 1)[1], "4")
+        self.assertEqual(rec["collection_fields"]["4"], "G14")
+
+
 if __name__ == "__main__":
     unittest.main()

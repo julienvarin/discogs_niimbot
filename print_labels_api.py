@@ -586,9 +586,18 @@ def find_sale_field_id(fields):
             0 if "for sale" in name else 1,
             fid,
         ))
-    if not candidates:
-        return None
-    return sorted(candidates)[0][2]
+    if candidates:
+        return sorted(candidates)[0][2]
+    # No field named for selling: fall back to a dropdown whose *options* read
+    # like sale states (e.g. a "Tag" field with To list / Listed / Sold).
+    for fid in sorted((fields or {}).keys()):
+        meta = fields[fid]
+        if meta.get("type") != "dropdown":
+            continue
+        kinds = {sale_status_kind(o) for o in meta.get("options") or []}
+        if "sold" in kinds and kinds & {"for_sale", "to_list"}:
+            return fid
+    return None
 
 
 def sale_status_options(meta):
@@ -601,7 +610,10 @@ def sale_status_options(meta):
 
 
 def sale_status_kind(value):
-    """Classify a status value: 'for_sale', 'sold', 'keep', 'other', or None if empty."""
+    """Classify a status value: 'to_list', 'for_sale', 'sold', 'keep', 'other', or None if empty.
+
+    'for_sale' covers "For sale" and "Listed"; 'to_list' is "To list"/"To sell".
+    """
     v = (value or "").strip().lower()
     if not v:
         return None
@@ -609,6 +621,8 @@ def sale_status_kind(value):
         return "keep"
     if "sold" in v and "unsold" not in v:
         return "sold"
+    if v.startswith(("to list", "to sell")):
+        return "to_list"
     if any(k in v for k in ("sale", "sell", "listed", "yes")):
         return "for_sale"
     return "other"
@@ -636,14 +650,15 @@ def record_sale_status(record, fields):
 
 
 def sale_status_tag(status):
-    """Short coloured tag for search results ('' for unset or 'keep')."""
-    if not status or status["kind"] == "keep":
+    """Short coloured tag for search results, using the real value.
+
+    Only sale states are shown; 'keep' and unrelated values ('other', e.g.
+    "Tagged" in a mixed-purpose field) give ''.
+    """
+    colour = {"to_list": "36", "for_sale": "33", "sold": "2;31"}.get((status or {}).get("kind"))
+    if not colour:
         return ""
-    if status["kind"] == "for_sale":
-        return " \033[33m[for sale]\033[0m"
-    if status["kind"] == "sold":
-        return " \033[2;31m[sold]\033[0m"
-    return f" \033[2m[{status['value']}]\033[0m"
+    return f" \033[{colour}m[{status['value'].lower()}]\033[0m"
 
 
 def next_sale_status(current, options):
@@ -1051,23 +1066,40 @@ def _edit_genre(current, pool):
 def _pick_option(name, options, current=None):
     """Numbered picker for a dropdown field. Returns the chosen option or None.
 
-    Keys: 1-9 pick · Space/Tab: next option after the current one · Enter or
-    Ctrl+C: cancel. Only ever returns one of `options`, so it's safe for
-    Discogs dropdown fields.
+    Keys: 1-9 pick on the current page · n/p or →/←: next/previous page
+    (more than 9 options) · Space/Tab: option after the current one · Enter
+    or Ctrl+C: cancel. Only ever returns one of `options`, so it's safe for
+    Discogs dropdown fields. A current value that's no longer in the option
+    list (an option renamed on Discogs) is shown but can't be re-picked.
     """
     if not options:
         sys.stdout.write(f"  \033[33m'{name}' has no options defined on Discogs.\033[0m\n")
         return None
-    shown = options[:9]
+    PAGE = 9
+    pages = (len(options) + PAGE - 1) // PAGE
     cur_l = (current or "").strip().lower()
-    sys.stdout.write(f"  \033[1m{name}\033[0m  \033[2m1-{len(shown)}: pick · Space: next · Enter: cancel\033[0m\n")
-    for i, o in enumerate(shown):
-        mark = " \033[36m← current\033[0m" if o.strip().lower() == cur_l else ""
-        sys.stdout.write(f"    [{i + 1}] {o}{mark}\n")
-    if len(options) > len(shown):
-        sys.stdout.write(f"    \033[2m(+{len(options) - len(shown)} more — set those on the Discogs website)\033[0m\n")
-    sys.stdout.write("  > ")
-    sys.stdout.flush()
+    in_list = any(o.strip().lower() == cur_l for o in options)
+    # Open on the page holding the current value
+    page = next((i // PAGE for i, o in enumerate(options) if o.strip().lower() == cur_l), 0)
+    lines_drawn = 0
+
+    def render():
+        nonlocal lines_drawn
+        if lines_drawn:
+            sys.stdout.write(f"\r\033[{lines_drawn}A\033[J")
+        shown = options[page * PAGE:(page + 1) * PAGE]
+        paging = f" · n/p: page {page + 1}/{pages}" if pages > 1 else ""
+        out = [f"  \033[1m{name}\033[0m  \033[2m1-{len(shown)}: pick{paging} · Space: next · Enter: cancel\033[0m"]
+        if cur_l and not in_list:
+            out.append(f"    \033[2mcurrent: {current} (no longer an option on Discogs)\033[0m")
+        for i, o in enumerate(shown):
+            mark = " \033[36m← current\033[0m" if o.strip().lower() == cur_l else ""
+            out.append(f"    [{i + 1}] {o}{mark}")
+        sys.stdout.write("\n".join(out) + "\n  > ")
+        sys.stdout.flush()
+        lines_drawn = len(out)
+
+    render()
     while True:
         ch = _getch()
         if ch in _KEY_ENTER or ch == _KEY_CTRL_C:
@@ -1077,6 +1109,11 @@ def _pick_option(name, options, current=None):
             choice = next_sale_status(current, options)
             sys.stdout.write(f"{choice}\n")
             return choice
+        if pages > 1 and ch in ("n", "p", "\x1b[C", "\x1b[D"):
+            page = (page + (1 if ch in ("n", "\x1b[C") else -1)) % pages
+            render()
+            continue
+        shown = options[page * PAGE:(page + 1) * PAGE]
         if ch.isdigit() and ch != "0" and int(ch) <= len(shown):
             choice = shown[int(ch) - 1]
             sys.stdout.write(f"{choice}\n")
