@@ -74,14 +74,28 @@ To try it without a Discogs account: `python3 docs/demo_collection_view.py` serv
 
 Every label that prints is written to `print_log.jsonl`, and the record is then marked as printed on Discogs:
 
+- **Tag workflow (used first if present):** a dropdown with *Tagged / To list / Listed / Sold* (see below). A printed record whose Notes and Genre are both filled in is set to **Tagged**. Records already at To list, Listed or Sold are never moved back, and records with Notes or Genre still empty are left alone (the print stays in the local log; click *Tagged* yourself once they're done).
 - **Recommended:** create a custom field once on Discogs (Collection → Settings → Custom fields), type *Textarea*, named something like **Label Printed**. Any field whose name contains "printed", "labeled" or "tagged" works. The print date is written there. A *Dropdown* field works too, set to an option like "Yes".
 - **Without that field:** a `[Label printed YYYY-MM-DD]` line is kept at the end of the record's Notes. It's removed before the label is drawn, so it never shows up on the label itself.
 
 If Discogs can't be reached, the entry stays unsynced in the log and is retried the next time the tool starts. Search results show `[printed …]` next to records that already have a label.
 
-### For sale / Sold / Keep
+### Tagged / To list / Listed / Sold
 
-You can flag records as for sale from the search screen, and the flag is saved to Discogs. It lives in a collection custom field, which you create once on the Discogs website (the API can't create fields):
+The app follows one status per record, saved to Discogs:
+
+| State | Meaning | How it's set |
+|-------|---------|--------------|
+| **Tagged** | All info filled in and the label printed | Automatically after printing (or click it) |
+| **To list** | Going up for sale | One click |
+| **Listed** | Listed for sale | One click |
+| **Sold** | Gone | One click |
+
+- **Collection view** (`Ctrl+G`): every card has the four buttons next to each other, and the current one is filled with its colour. The side panel has the same buttons, and the toolbar has a Tag filter (including "No tag" and old values).
+- **Terminal:** `Ctrl+F`, then the result's number, then `1`-`4` (or `Space` for the next state). The `Ctrl+E` edit panel shows the same coloured row.
+- Discogs can't empty a field, so a state can't be switched off, only changed to another one.
+
+The status lives in a collection custom field. If you don't have one yet, create it once on the Discogs website (the API can't create fields):
 
 1. discogs.com → **Collection** → **Settings** (gear icon) → **Custom fields** → add a field
 2. Name it **For sale**, type **Dropdown**, with the options **For sale**, **Sold**, **Keep**
@@ -90,7 +104,7 @@ Any field whose name contains "sale", "sell" or "sold" is picked up, except pric
 
 - Search, press `Ctrl+F`, then the result's number, then pick a status (`1`-`9`, or `Space` for the next one).
 - The `Ctrl+E` edit panel lists the sale field too, and every dropdown field (Media/Sleeve Condition, …) now gets the same picker.
-- Search results show the sale state with its real value: `[to list]`, `[listed]` / `[for sale]`, `[sold]`. Other values ("Keep", or "Tagged" in a mixed-purpose field) are not shown, to keep the list quiet.
+- Search results show the state with its real value: `[to list]`, `[listed]` / `[for sale]`, `[sold]`; *Tagged* shows as `[printed]`. "Keep" and old values aren't shown, to keep the list quiet.
 - Dropdowns with more than 9 options (e.g. a Genre dropdown) page with `n`/`p` or the arrow keys. A value whose option was renamed on Discogs is shown as "no longer an option" and can't be re-picked.
 
 If the field doesn't exist yet, `Ctrl+F` shows these setup steps; once you've created the field, press `Ctrl+F` again and it's picked up without restarting.

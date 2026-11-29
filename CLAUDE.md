@@ -20,7 +20,6 @@ labels/                  — Generated label sessions (gitignored)
 .collection_cache.json   — Runtime collection cache (gitignored)
 .release_cache.json      — Per-release /releases/{id} cache: country, styles, barcodes (gitignored)
 print_log.jsonl          — Local log of printed labels + Discogs sync status (gitignored)
-tests/                   — unittest suite, `requests` + `_getch` mocked (python3 -m unittest discover -s tests)
 venv/                    — Python virtualenv (gitignored)
 ```
 
@@ -66,11 +65,12 @@ Each record: `release_id`, `instance_id`, `folder_id`, `artist`, `title`, `label
 
 ### Collection view (`collection_view.py`)
 - Status scale (worst → best): `missing_both`, `missing_style`, `missing_notes`, `easy`, `ready`, `printed` — `record_status()`; `easy` = has notes, no style, and Discogs has exactly one style (or no styles and one genre). Unknown styles never count as easy
-- `CollectionViewServer` (ThreadingHTTPServer on 127.0.0.1, random port or `DISCOGS_VIEW_PORT`) talks to Discogs only through `ViewBackend` in `print_labels_api.py`. Requests need the random token (`?t=` or `X-View-Token`). API: `GET /api/state`, `GET /api/version` (polled every 4s), `POST /api/edit {key, field: notes|style, value}`, `POST /api/queue {key, queued}`, `POST /api/details {stop?}` (background `/releases/{id}` fetch, 1.1s apart)
+- `CollectionViewServer` (ThreadingHTTPServer on 127.0.0.1, random port or `DISCOGS_VIEW_PORT`) talks to Discogs only through `ViewBackend` in `print_labels_api.py`. Requests need the random token (`?t=` or `X-View-Token`). API: `GET /api/state`, `GET /api/version` (polled every 4s), `POST /api/edit {key, field: notes|style, value}`, `POST /api/queue {key, queued}`, `POST /api/tag {key, value}`, `POST /api/details {stop?}` (background `/releases/{id}` fetch, 1.1s apart)
 - Opened with `Ctrl+G` or `--view`; dies with the script
 - `collection_view.py` must not import `print_labels_api` (the script runs as `__main__`, a second import would duplicate its globals)
 
 ### Print tracking
+- If the status dropdown has a "Tagged" option (`tag_printed_option`), `mark_printed_on_discogs` sets it — only when Notes and Genre are filled (`record_info_missing`), never over To list/Listed/Sold; incomplete records return ok without a write. Tag kinds in `TAG_PRINTED_KINDS` make `record_printed_date` return "yes" (old values like "Done" don't count). Otherwise:
 - `print_labels()` returns only the label tuples that actually printed; `log_and_sync_printed()` appends them to `print_log.jsonl` and marks each on Discogs
 - Target: a custom field whose name contains printed/labeled/tagged (`find_printed_field_id`); fallback is a trailing `[Label printed DATE]` line in Notes, removed by `strip_print_marker()` before rendering
 - Unsynced log entries are retried at startup by `sync_pending_prints()`
@@ -79,8 +79,10 @@ Each record: `release_id`, `instance_id`, `folder_id`, `artist`, `title`, `label
 - Stored in a collection custom field found by `find_sale_field_id` (name contains for sale/sale/sell/sold; price/date-like names excluded; dropdown preferred). The API can't create fields; `SALE_SETUP_HELP` tells the user how
 - Fallback: a dropdown whose options include a "sold" state plus a "for_sale"/"to_list" state (the real collection uses field "Tag": Tagged / To list / Listed / Sold, which also holds labelling states and legacy values like "Done", "Y", "To do")
 - Dropdown: only `meta["options"]` are ever written (Discogs rejects others). Textarea: `SALE_TEXT_VALUES` ("For sale", "Sold", "Keep" — Keep = not for sale, since the API can't clear a field)
-- `record_sale_status(record, fields)` → `{"value", "kind", "field_id", "field_name"}` or None; `kind` ∈ to_list/for_sale/sold/keep/other ("Listed" → for_sale). Pure, reads the cache only — use it for colour-coding/grids
+- `record_sale_status(record, fields)` → `{"value", "kind", "field_id", "field_name"}` or None; `kind` ∈ tagged/to_list/for_sale/sold/keep/other ("Listed" → for_sale). Pure, reads the cache only — use it for colour-coding/grids
 - `set_sale_status()` writes via `update_field_value()` and patches the cache; `prompt_sale_status()` is the Ctrl+F flow; `_pick_option()` is the generic dropdown picker also used by `edit_record_fields` for every dropdown field
+- Collection view: `build_row` adds `tag`; `/api/state` has `tag_field` {name, options, kinds}; `POST /api/tag {key, value}` → `ViewBackend.set_tag`. Cards are `div.card` > `button.card-main` + `.chips` (the Tag buttons). Terminal chips: `sale_status_chips()`
+- Dropdown Genre: `ViewBackend._field(value=…)` only accepts its options; `genre_pool()` returns them
 - Marketplace listings (`POST /marketplace/listings`) are deliberately not created — that publishes a listing
 
 ### Printer
@@ -109,7 +111,7 @@ python3 generate_label_png.py
 - Paste a release ID or Discogs URL and press Enter to add directly
 - Enter on a catalog number / barcode (or a scanner burst) → edit panel, or add to selection with `--scan-action select` / `Tab`
 - `Ctrl+B` — scan mode; `Ctrl+G` — collection view in the browser; `Ctrl+E` then `0`–`4` — edit a result
-- `Ctrl+F` then `0`–`4` — set sale status (picker: `1`–`9`, `n`/`p` or arrows to page, Space = next option)
+- `Ctrl+F` then `0`–`4` — set Tag state (coloured row; picker: `1`–`9`, `n`/`p` or arrows to page, Space = next option)
 - `Ctrl+R` — refresh collection (re-fetches page 1)
 - `Ctrl+U` — clear current input
 - Empty Enter when records are selected → proceed to label generation
