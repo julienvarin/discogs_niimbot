@@ -540,6 +540,157 @@ def sync_pending_prints(token, username, collection, entries=None):
     return ok_count, fail_count
 
 
+# === Sale status (collection custom field) ===
+#
+# The "for sale" flag lives in a collection custom field the user creates once
+# on Discogs (Collection → Settings → Custom fields). The API can read and
+# write field values but cannot create fields. Detection is by name: anything
+# containing "for sale", "sale", "sell" or "sold" — except price/date-style
+# fields like "Sale price" or "Sold on", which must never receive a status.
+#
+# - Dropdown field: only its real option values are ever written (Discogs
+#   rejects anything else).
+# - Textarea field: SALE_TEXT_VALUES are written. "Keep" doubles as "not for
+#   sale", since the API cannot clear a field.
+
+SALE_FIELD_KEYWORDS = ("for sale", "sale", "sell", "sold")
+SALE_FIELD_EXCLUDE = ("price", "date", "paid", "cost", "fee", "when", "€", "$", "£")
+SALE_TEXT_VALUES = ("For sale", "Sold", "Keep")
+
+SALE_SETUP_HELP = (
+    "No 'For sale' field in your Discogs collection yet. The API can't create one, so:\n"
+    "    1. discogs.com → Collection → Settings (gear icon) → Custom fields → Add field\n"
+    "    2. Name it 'For sale', type Dropdown, options: For sale, Sold, Keep\n"
+    "    3. Come back here and press Ctrl+F again (the field list is re-read)"
+)
+
+
+def find_sale_field_id(fields):
+    """Return the field_id of the sale-status custom field, or None.
+
+    Prefers a dropdown, then a name containing "for sale", then the lowest
+    field id, so the choice is stable across runs.
+    """
+    candidates = []
+    for fid, meta in (fields or {}).items():
+        name = (meta.get("name") or "").lower()
+        if not any(k in name for k in SALE_FIELD_KEYWORDS):
+            continue
+        if any(x in name for x in SALE_FIELD_EXCLUDE):
+            continue
+        candidates.append((
+            0 if meta.get("type") == "dropdown" else 1,
+            0 if "for sale" in name else 1,
+            fid,
+        ))
+    if not candidates:
+        return None
+    return sorted(candidates)[0][2]
+
+
+def sale_status_options(meta):
+    """Values that may be written to the sale field (real dropdown options, or defaults)."""
+    if not meta:
+        return []
+    if meta.get("type") == "dropdown":
+        return [o for o in (meta.get("options") or []) if str(o).strip()]
+    return list(SALE_TEXT_VALUES)
+
+
+def sale_status_kind(value):
+    """Classify a status value: 'for_sale', 'sold', 'keep', 'other', or None if empty."""
+    v = (value or "").strip().lower()
+    if not v:
+        return None
+    if any(k in v for k in ("not for sale", "not sale", "nfs", "keep")) or v in ("no", "-", "none"):
+        return "keep"
+    if "sold" in v and "unsold" not in v:
+        return "sold"
+    if any(k in v for k in ("sale", "sell", "listed", "yes")):
+        return "for_sale"
+    return "other"
+
+
+def record_sale_status(record, fields):
+    """Sale status of a collection record, read from the cache. Returns
+    {"value", "kind", "field_id", "field_name"} or None when unset or no field.
+
+    `kind` is 'for_sale' | 'sold' | 'keep' | 'other'. Pure (no API calls), so
+    it's safe to call for every record, e.g. when colour-coding a grid.
+    """
+    fid = find_sale_field_id(fields)
+    if fid is None:
+        return None
+    value = str((record.get("collection_fields") or {}).get(str(fid)) or "").strip()
+    if not value:
+        return None
+    return {
+        "value": value,
+        "kind": sale_status_kind(value),
+        "field_id": fid,
+        "field_name": (fields.get(fid) or {}).get("name", ""),
+    }
+
+
+def sale_status_tag(status):
+    """Short coloured tag for search results ('' for unset or 'keep')."""
+    if not status or status["kind"] == "keep":
+        return ""
+    if status["kind"] == "for_sale":
+        return " \033[33m[for sale]\033[0m"
+    if status["kind"] == "sold":
+        return " \033[2;31m[sold]\033[0m"
+    return f" \033[2m[{status['value']}]\033[0m"
+
+
+def next_sale_status(current, options):
+    """The option after `current` in `options` (wrapping); first option if unset/unknown."""
+    if not options:
+        return None
+    cur = (current or "").strip().lower()
+    for i, o in enumerate(options):
+        if o.strip().lower() == cur:
+            return options[(i + 1) % len(options)]
+    return options[0]
+
+
+def reload_field_definitions(token, username):
+    """Drop the cached field definitions and fetch them again."""
+    global _field_cache
+    _field_cache = None
+    return get_field_definitions(token, username)
+
+
+def set_sale_status(record, token, username, collection, value):
+    """Write `value` to the sale field on Discogs and patch the cache.
+
+    Returns (ok, message). Refuses values that aren't valid dropdown options.
+    """
+    fields = get_field_definitions(token, username)
+    fid = find_sale_field_id(fields)
+    if fid is None:
+        return False, "no sale field"
+    meta = fields.get(fid) or {}
+    options = sale_status_options(meta)
+    if meta.get("type") == "dropdown" and value not in options:
+        return False, f"'{value}' is not an option of '{meta.get('name')}'"
+    if not str(value or "").strip():
+        return False, "empty value (the Discogs API can't clear a field)"
+    ok = update_field_value(
+        token, username,
+        record["folder_id"], record["release_id"], record["instance_id"],
+        fid, value,
+    )
+    if not ok:
+        return False, "Discogs write failed"
+    record.setdefault("collection_fields", {})[str(fid)] = value
+    try:
+        save_cache(collection)
+    except Exception as e:
+        return True, f"saved (cache save failed: {e})"
+    return True, f"{meta.get('name')} → {value}"
+
+
 def _normalize_newlines(text):
     """Collapse \\r\\n and bare \\r to \\n so the editor renders cleanly."""
     if not text:
@@ -894,6 +1045,70 @@ def _edit_genre(current, pool):
         render()
 
 
+def _pick_option(name, options, current=None):
+    """Numbered picker for a dropdown field. Returns the chosen option or None.
+
+    Keys: 1-9 pick · Space/Tab: next option after the current one · Enter or
+    Ctrl+C: cancel. Only ever returns one of `options`, so it's safe for
+    Discogs dropdown fields.
+    """
+    if not options:
+        sys.stdout.write(f"  \033[33m'{name}' has no options defined on Discogs.\033[0m\n")
+        return None
+    shown = options[:9]
+    cur_l = (current or "").strip().lower()
+    sys.stdout.write(f"  \033[1m{name}\033[0m  \033[2m1-{len(shown)}: pick · Space: next · Enter: cancel\033[0m\n")
+    for i, o in enumerate(shown):
+        mark = " \033[36m← current\033[0m" if o.strip().lower() == cur_l else ""
+        sys.stdout.write(f"    [{i + 1}] {o}{mark}\n")
+    if len(options) > len(shown):
+        sys.stdout.write(f"    \033[2m(+{len(options) - len(shown)} more — set those on the Discogs website)\033[0m\n")
+    sys.stdout.write("  > ")
+    sys.stdout.flush()
+    while True:
+        ch = _getch()
+        if ch in _KEY_ENTER or ch == _KEY_CTRL_C:
+            sys.stdout.write("\n")
+            return None
+        if ch in (" ", _KEY_TAB):
+            choice = next_sale_status(current, options)
+            sys.stdout.write(f"{choice}\n")
+            return choice
+        if ch.isdigit() and ch != "0" and int(ch) <= len(shown):
+            choice = shown[int(ch) - 1]
+            sys.stdout.write(f"{choice}\n")
+            return choice
+
+
+def prompt_sale_status(record, token, username, collection):
+    """Quick sale-status picker for one record (Ctrl+F in search). Returns a status line."""
+    fields = get_field_definitions(token, username)
+    fid = find_sale_field_id(fields)
+    if fid is None:
+        # The user may have just created the field on the website
+        fields = reload_field_definitions(token, username)
+        fid = find_sale_field_id(fields)
+    if fid is None:
+        return "\033[33m" + SALE_SETUP_HELP + "\033[0m"
+    meta = fields.get(fid) or {}
+    status = record_sale_status(record, fields)
+    current = status["value"] if status else ""
+    sys.stdout.write("\r\033[J\n")
+    sys.stdout.write(f"  {clean_name(record['artist'])} — {record['title']}\n")
+    choice = _pick_option(meta.get("name", "For sale"), sale_status_options(meta), current)
+    caption = f"{record['artist']} - {record['title']}"
+    if choice is None:
+        return "(sale status unchanged)"
+    if choice == current:
+        return f"(already '{choice}': {caption})"
+    sys.stdout.write("  Saving to Discogs… ")
+    sys.stdout.flush()
+    ok, msg = set_sale_status(record, token, username, collection, choice)
+    if ok:
+        return f"\033[32m✓\033[0m {caption}: {msg}"
+    return f"\033[31m✗\033[0m {caption}: {msg}"
+
+
 def edit_record_fields(record, token, username, collection):
     """Inline edit panel for a single collection record.
 
@@ -904,9 +1119,16 @@ def edit_record_fields(record, token, username, collection):
     fields = get_field_definitions(token, username)
     notes_fid = find_field_id(fields, "notes")
     genre_fid = find_field_id(fields, "genre", "style")
+    sale_fid = find_sale_field_id(fields)
+    # Other dropdown fields (e.g. Media/Sleeve Condition) get the picker too
+    known = {notes_fid, genre_fid, sale_fid}
+    extra_dropdowns = [
+        fid for fid, meta in fields.items()
+        if meta.get("type") == "dropdown" and fid not in known
+    ]
 
-    if notes_fid is None and genre_fid is None:
-        sys.stdout.write("  No editable Notes or Genre fields found in your Discogs collection.\n")
+    if notes_fid is None and genre_fid is None and sale_fid is None and not extra_dropdowns:
+        sys.stdout.write("  No editable fields found in your Discogs collection.\n")
         return
 
     cached = record.setdefault("collection_fields", {})
@@ -926,12 +1148,21 @@ def edit_record_fields(record, token, username, collection):
         if notes_fid is not None:
             cur = (cached.get(str(notes_fid), "") or "").replace("\n", " ⏎ ")
             preview = (cur[:48] + "…") if len(cur) > 48 else cur
-            sys.stdout.write(f"  [1] {_label(notes_fid):<32} : {preview}\n")
             menu.append(("notes", notes_fid))
+            sys.stdout.write(f"  [{len(menu)}] {_label(notes_fid):<32} : {preview}\n")
         if genre_fid is not None:
             cur = cached.get(str(genre_fid), "")
-            sys.stdout.write(f"  [2] {_label(genre_fid):<32} : {cur}\n")
             menu.append(("genre", genre_fid))
+            sys.stdout.write(f"  [{len(menu)}] {_label(genre_fid):<32} : {cur}\n")
+        if sale_fid is not None:
+            cur = cached.get(str(sale_fid), "") or "\033[2m(not set)\033[0m"
+            menu.append(("sale", sale_fid))
+            sys.stdout.write(f"  [{len(menu)}] {_label(sale_fid):<32} : {cur}\n")
+        for fid in extra_dropdowns[:max(0, 9 - len(menu))]:
+            menu.append(("dropdown", fid))
+            sys.stdout.write(f"  [{len(menu)}] {_label(fid):<32} : {cached.get(str(fid), '')}\n")
+        if sale_fid is None:
+            sys.stdout.write("  \033[2m(no 'For sale' field — create one on Discogs: Collection → Settings → Custom fields)\033[0m\n")
         sys.stdout.write("  " + "─" * 56 + "\n")
         sys.stdout.write(f"  Pick a field (1-{len(menu)}), or Enter to go back: ")
         sys.stdout.flush()
@@ -949,26 +1180,14 @@ def edit_record_fields(record, token, username, collection):
         kind, fid = menu[idx]
         sys.stdout.write(ch + "\n\n")
 
-        # Refuse to free-text-edit a dropdown field — Discogs would reject
-        # any value that's not in the predefined option list, and we don't
-        # have a dropdown picker yet. Surface the list of allowed options so
-        # the user knows what to do on the web UI.
+        # Dropdown fields (and the sale field) use a picker that only offers
+        # the real option values, since Discogs rejects anything else.
         meta = fields.get(fid) or {}
-        if meta.get("type") == "dropdown":
-            opts = meta.get("options") or []
-            sys.stdout.write(
-                f"  \033[33m'{meta.get('name')}' is a dropdown field — free-text edit not supported.\033[0m\n"
-            )
-            if opts:
-                sys.stdout.write("  Allowed values: " + ", ".join(opts[:8]))
-                if len(opts) > 8:
-                    sys.stdout.write(f" (+{len(opts) - 8} more)")
-                sys.stdout.write("\n")
-            sys.stdout.write("  \033[2m(set this on the Discogs web UI; a picker is on the roadmap)\033[0m\n")
-            continue
-
         current = cached.get(str(fid), "")
-        if kind == "notes":
+        if meta.get("type") == "dropdown" or kind == "sale":
+            opts = sale_status_options(meta) if kind == "sale" else (meta.get("options") or [])
+            new_value = _pick_option(meta.get("name", "?"), opts, current)
+        elif kind == "notes":
             new_value = _edit_notes(current)
         else:
             pool = gather_genre_pool(collection, genre_fid)
@@ -1043,6 +1262,7 @@ def get_release_ids(collection, token, username):
     matches = []
     status_msg = ""
     edit_mode = False  # Ctrl+E sets this; next digit picks a match to edit
+    sale_mode = False  # Ctrl+F sets this; next digit sets that match's sale status
 
     # Print history: local log, plus whatever is already marked on Discogs
     fields = get_field_definitions(token, username)
@@ -1056,6 +1276,13 @@ def get_release_ids(collection, token, username):
         sys.stdout.write(s)
         sys.stdout.flush()
 
+    def _mode_hint():
+        if edit_mode:
+            return "[edit which? 0-4] "
+        if sale_mode:
+            return "[for sale: which? 0-4] "
+        return ""
+
     def _has_letters():
         return any(c.isalpha() for c in buf)
 
@@ -1066,7 +1293,7 @@ def get_release_ids(collection, token, username):
         if status_msg:
             _write(f"  {status_msg}\n")
 
-        edit_hint = "[edit which? 0-4] " if edit_mode else ""
+        edit_hint = _mode_hint()
         count = f"[{len(selected)} selected] " if selected else ""
         _write(f"{edit_hint}{count}> {buf}")
 
@@ -1076,7 +1303,7 @@ def get_release_ids(collection, token, username):
             for i, r in enumerate(matches):
                 rid = r["release_id"]
                 added = " *" if rid in selected_ids else ""
-                results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}{_printed_tag(r)}")
+                results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}{_printed_tag(r)}{sale_status_tag(record_sale_status(r, fields))}")
         else:
             matches = []
 
@@ -1085,14 +1312,15 @@ def get_release_ids(collection, token, username):
             for line in results:
                 _write(f"  {line}\n")
             _write(f"\033[{len(results) + 1}A")
-            edit_hint = "[edit which? 0-4] " if edit_mode else ""
+            edit_hint = _mode_hint()
             count = f"[{len(selected)} selected] " if selected else ""
             _write(f"\r{edit_hint}{count}> {buf}")
 
         sys.stdout.flush()
 
     print("\nType to search (artist/title/label), or paste release IDs/URLs.")
-    print("Press 0-4 to pick a search result. Ctrl+E then 0-4 to edit notes/genre.")
+    print("Press 0-4 to pick a search result. Ctrl+E then 0-4 to edit notes/genre/sale status.")
+    print("Ctrl+F then 0-4 to set a record's sale status (For sale / Sold / Keep).")
     print("Ctrl+R to refresh collection. Enter on empty line to finish.\n")
     _redraw()
 
@@ -1109,6 +1337,7 @@ def get_release_ids(collection, token, username):
             buf = ""
             status_msg = ""
             edit_mode = False
+            sale_mode = False
             _redraw()
             continue
 
@@ -1118,6 +1347,18 @@ def get_release_ids(collection, token, username):
                 status_msg = "Search for a record first, then Ctrl+E."
             else:
                 edit_mode = True
+                sale_mode = False
+                status_msg = ""
+            _redraw()
+            continue
+
+        # Ctrl+F — arm "set sale status of next pick" mode
+        if ch == '\x06':
+            if not matches:
+                status_msg = "Search for a record first, then Ctrl+F."
+            else:
+                sale_mode = True
+                edit_mode = False
                 status_msg = ""
             _redraw()
             continue
@@ -1137,6 +1378,7 @@ def get_release_ids(collection, token, username):
         # Enter — also drops out of edit-mode if armed
         if ch in ('\r', '\n'):
             edit_mode = False
+            sale_mode = False
             if not buf:
                 if selected:
                     _write("\r\033[J\n")
@@ -1193,6 +1435,12 @@ def get_release_ids(collection, token, username):
                     buf = ""
                     _redraw()
                     continue
+                if sale_mode:
+                    sale_mode = False
+                    status_msg = prompt_sale_status(r, token, username, collection)
+                    fields = get_field_definitions(token, username)  # may have been reloaded
+                    _redraw()
+                    continue
                 rid = r["release_id"]
                 if rid not in selected_ids:
                     selected.append(r)
@@ -1204,9 +1452,9 @@ def get_release_ids(collection, token, username):
                 _redraw()
                 continue
             # Out-of-range digit while armed → cancel edit mode, fall through
-            if edit_mode:
-                edit_mode = False
-                status_msg = "Edit cancelled (no result at that index)."
+            if edit_mode or sale_mode:
+                edit_mode = sale_mode = False
+                status_msg = "Cancelled (no result at that index)."
                 _redraw()
                 continue
 

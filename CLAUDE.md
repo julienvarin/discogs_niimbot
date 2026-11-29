@@ -15,6 +15,7 @@ nimmy/                   — BLE printer library (local copy, modified from Niim
 labels/                  — Generated label sessions (gitignored)
 .collection_cache.json   — Runtime collection cache (gitignored)
 print_log.jsonl          — Local log of printed labels + Discogs sync status (gitignored)
+tests/                   — unittest suite, `requests` + `_getch` mocked (python3 -m unittest discover -s tests)
 venv/                    — Python virtualenv (gitignored)
 ```
 
@@ -54,6 +55,13 @@ All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collec
 - Target: a custom field whose name contains printed/labeled/tagged (`find_printed_field_id`); fallback is a trailing `[Label printed DATE]` line in Notes, removed by `strip_print_marker()` before rendering
 - Unsynced log entries are retried at startup by `sync_pending_prints()`
 
+### Sale status
+- Stored in a collection custom field found by `find_sale_field_id` (name contains for sale/sale/sell/sold; price/date-like names excluded; dropdown preferred). The API can't create fields; `SALE_SETUP_HELP` tells the user how
+- Dropdown: only `meta["options"]` are ever written (Discogs rejects others). Textarea: `SALE_TEXT_VALUES` ("For sale", "Sold", "Keep" — Keep = not for sale, since the API can't clear a field)
+- `record_sale_status(record, fields)` → `{"value", "kind", "field_id", "field_name"}` or None; `kind` ∈ for_sale/sold/keep/other. Pure, reads the cache only — use it for colour-coding/grids
+- `set_sale_status()` writes via `update_field_value()` and patches the cache; `prompt_sale_status()` is the Ctrl+F flow; `_pick_option()` is the generic dropdown picker also used by `edit_record_fields` for every dropdown field
+- Marketplace listings (`POST /marketplace/listings`) are deliberately not created — that publishes a listing
+
 ### Printer
 - Niimbot B1 thermal label printer, 203 DPI, 384px max width
 - Uses `nimmy/` package (local copy of NiimPrintX's nimmy, with modifications to `printer.py`, `logger_config.py`) — imported directly, no path hacks needed
@@ -75,6 +83,8 @@ python3 generate_label_png.py
 ### Interactive mode shortcuts
 - Type text to search by artist/title/label; press `0`–`4` to pick a result
 - Paste a release ID or Discogs URL and press Enter to add directly
+- `Ctrl+E` then `0`–`4` — edit panel (notes, genre, sale status, dropdown fields)
+- `Ctrl+F` then `0`–`4` — set sale status (picker: `1`–`9`, Space = next option)
 - `Ctrl+R` — refresh collection (re-fetches page 1)
 - `Ctrl+U` — clear current input
 - Empty Enter when records are selected → proceed to label generation

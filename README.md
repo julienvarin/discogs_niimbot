@@ -41,11 +41,38 @@ Every label that prints is written to `print_log.jsonl`, and the record is then 
 
 If Discogs can't be reached, the entry stays unsynced in the log and is retried the next time the tool starts. Search results show `[printed …]` next to records that already have a label.
 
+### For sale / Sold / Keep
+
+You can flag records as for sale from the search screen, and the flag is saved to Discogs. It lives in a collection custom field, which you create once on the Discogs website (the API can't create fields):
+
+1. discogs.com → **Collection** → **Settings** (gear icon) → **Custom fields** → add a field
+2. Name it **For sale**, type **Dropdown**, with the options **For sale**, **Sold**, **Keep**
+
+Any field whose name contains "sale", "sell" or "sold" is picked up, except price/date fields like "Sale price". For a dropdown, the app only ever offers its real options, since Discogs rejects other values. A *Textarea* field works too: the app then writes "For sale", "Sold" or "Keep" ("Keep" stands in for "not for sale", because the API can't empty a field).
+
+- Search, press `Ctrl+F`, then the result's number, then pick a status (`1`-`9`, or `Space` for the next one).
+- The `Ctrl+E` edit panel lists the sale field too, and every dropdown field (Media/Sleeve Condition, …) now gets the same picker.
+- Search results show `[for sale]` or `[sold]`. "Keep" is not shown, to keep the list quiet.
+
+If the field doesn't exist yet, `Ctrl+F` shows these setup steps; once you've created the field, press `Ctrl+F` again and it's picked up without restarting.
+
+This only flags records in your collection. It does **not** create a Marketplace listing.
+
 ### Keyboard shortcuts
 
 | Key | Action |
 |-----|--------|
 | `0`-`4` | Pick a search result |
+| `Ctrl+E`, then `0`-`4` | Edit notes / genre / sale status / dropdown fields of a result |
+| `Ctrl+F`, then `0`-`4` | Set the sale status of a result |
 | `Ctrl+R` | Refresh collection from Discogs |
 | `Ctrl+U` | Clear current input |
 | Enter (empty) | Done selecting, generate labels |
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests mock `requests` and the keyboard, so they need no Discogs token or printer.
