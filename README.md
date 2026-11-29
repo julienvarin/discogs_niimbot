@@ -23,14 +23,52 @@ You'll need a Discogs personal token. Get one at [discogs.com/settings/developer
 
 ```bash
 source venv/bin/activate
-python3 print_labels_api.py
+python3 print_labels_api.py              # add --view to open the collection view, --full-refresh to re-fetch everything
 ```
 
 1. Type to search your collection by artist, title, or label. Press a number to pick a result.
-2. Keep searching to add more, or paste a Discogs release ID or URL directly.
+2. Keep searching to add more, paste a Discogs release ID or URL, or scan a catalog number.
 3. Press Enter on an empty line when you're done selecting.
 4. A preview opens in Preview.app. You can then print all, pick specific labels by index, or skip.
 5. Labels are saved to `labels/labels-YYYY-MM-DD/`.
+
+### Scanning catalog numbers
+
+A USB or Bluetooth barcode scanner works as a keyboard: it types the code and presses Enter. Scan a record's catalog number (or its barcode) at the search prompt and its edit panel opens right away, so you can fill in Notes and Collection Style while the record is in your hands.
+
+- Matching ignores case, spaces, dashes and dots: `WARP CD 123`, `warpcd123` and `WARP-CD-123` are the same.
+- If several records share the catalog number, you get a short list to pick from.
+- Barcodes match once the release's details are cached (they come from `/releases/{id}`, see *Fetch details* below). For a barcode that isn't cached yet, the tool asks Discogs' database search once, keeps only releases in your collection, and remembers the match.
+- In the edit panel, `s` fills in Collection Style when Discogs lists exactly one style, and `p` adds the record to the print selection.
+- The prompt tells a scanner from a person by typing speed, so digits in a scan are never taken as "pick result N". To be sure, press `Ctrl+B` for scan mode: live search is off and every Enter is a lookup.
+- `Tab` switches what a scan does: open the edit panel (default) or just add the record to the selection. You can also start with `--scan-action select`, or set `DISCOGS_SCAN_ACTION=select`.
+
+The first run after this update re-fetches the whole collection once, so the cache gets catalog numbers, styles and cover thumbnails.
+
+### Collection view
+
+Press `Ctrl+G` at the prompt, or start with `python3 print_labels_api.py --view`, to open your whole collection in the browser as a colour-coded grid:
+
+| Status | Meaning |
+|--------|---------|
+| Missing both | No Notes and no Collection Style |
+| Missing style | Has Notes, and Discogs lists several styles (or they aren't known yet), so you need to pick |
+| Missing notes | Has a Collection Style but no Notes |
+| 1 click | Has Notes, and the release has exactly one Discogs style, so it can be filled in for you |
+| Ready | Everything filled in, no label yet |
+| Printed | A label has been printed (print log or the Discogs printed field/marker); shown greyed out |
+
+The top shows how much of the collection is tagged. Hover the bar for each status's count and percentage, and click a part of it to filter (click more parts to combine them, *Show all* to reset). You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
+
+Click a record to edit its Notes and Collection Style. Changes are saved to Discogs straight away, and *Save & next* moves to the next record in the current view. *Queue for printing* adds the record to the terminal's selection: press Enter on an empty line there to print. *Fill 1 click* writes the single Discogs style into every "1 click" record, about one per second, and you can stop it at any time.
+
+*Fetch details* calls `/releases/{id}` for records that aren't cached yet, about one per second (Discogs allows 60 a minute), and stores country, styles and barcodes in `.release_cache.json`. You only need it for barcode scanning, or if your cache has no styles. Records you print get cached anyway.
+
+The page is served from `127.0.0.1` by the running script and only works with the link it prints (it carries a random token). It stops when you quit the script.
+
+![Collection view](docs/screenshots/07_collection_view.png)
+
+To try it without a Discogs account: `python3 docs/demo_collection_view.py` serves a made-up collection, and writes go nowhere.
 
 ### Print tracking
 
@@ -64,8 +102,12 @@ This only flags records in your collection. It does **not** create a Marketplace
 | Key | Action |
 |-----|--------|
 | `0`-`4` | Pick a search result |
-| `Ctrl+E`, then `0`-`4` | Edit notes / genre / sale status / dropdown fields of a result |
+| `Ctrl+E` then `0`-`4` | Edit notes / genre / tag / dropdown fields of a result |
 | `Ctrl+F`, then `0`-`4` | Set the sale status of a result |
+| Enter (on text) | Look up a release ID/URL, catalog number or barcode |
+| `Ctrl+B` | Scan mode on/off |
+| `Tab` | A scan opens the edit panel / adds to the selection |
+| `Ctrl+G` | Open the collection view in the browser |
 | `Ctrl+R` | Refresh collection from Discogs |
 | `Ctrl+U` | Clear current input |
 | Enter (empty) | Done selecting, generate labels |
@@ -73,7 +115,7 @@ This only flags records in your collection. It does **not** create a Marketplace
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests -v
 ```
 
-The tests mock `requests` and the keyboard, so they need no Discogs token or printer.
+The tests mock `requests`, so they need no token, network or printer.

@@ -224,8 +224,9 @@ class UiTests(unittest.TestCase):
         out = io.StringIO()
         with self._keys(*keys), mock.patch("sys.stdout", new=out), \
                 mock.patch.object(app, "printed_dates_by_release", return_value={}), \
+                mock.patch.object(app, "SCAN_BURST_SECONDS", -1), \
                 mock.patch.object(app.requests, "post", return_value=_resp(204)):
-            selected = app.get_release_ids(coll, "tok", "me")
+            selected = app.get_release_ids(coll, "tok", "me", queue=app.PrintQueue())
         self.assertEqual(rec["collection_fields"]["5"], "For sale")
         self.assertEqual(selected, [rec])
         self.assertIn("[for sale]", out.getvalue())

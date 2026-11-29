@@ -16,12 +16,15 @@ import termios
 import math
 import time
 import subprocess
+import threading
+import unicodedata
 from datetime import datetime
 
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
 from generate_label_png import generate_label, LABEL_WIDTH, LABEL_HEIGHT
+import collection_view
 
 
 # === Constants ===
@@ -68,23 +71,28 @@ def api_headers(token):
 
 # === API helpers ===
 
-def api_get(endpoint, token, params=None, _retries=3):
-    """Make an authenticated GET request to the Discogs API. Returns parsed JSON or None."""
+def api_get(endpoint, token, params=None, _retries=3, quiet=False):
+    """Make an authenticated GET request to the Discogs API. Returns parsed JSON or None.
+
+    quiet=True suppresses progress messages (used by background fetches so
+    they don't scribble over the interactive prompt).
+    """
+    say = (lambda *_: None) if quiet else print
     url = f"{API_BASE}{endpoint}" if endpoint.startswith("/") else endpoint
     resp = requests.get(url, headers=api_headers(token), params=params)
     if resp.status_code == 401:
         print("Error: invalid Discogs token. Delete ~/.discogs_token and re-run.")
         sys.exit(1)
     if resp.status_code == 429:
-        print("  Rate limited. Waiting 60s...")
+        say("  Rate limited. Waiting 60s...")
         time.sleep(60)
-        return api_get(endpoint, token, params, _retries)
+        return api_get(endpoint, token, params, _retries, quiet)
     if resp.status_code >= 500 and _retries > 0:
-        print(f"  Server error {resp.status_code}, retrying in 3s...")
+        say(f"  Server error {resp.status_code}, retrying in 3s...")
         time.sleep(3)
-        return api_get(endpoint, token, params, _retries - 1)
+        return api_get(endpoint, token, params, _retries - 1, quiet)
     if resp.status_code != 200:
-        print(f"  API error {resp.status_code}: {endpoint}")
+        say(f"  API error {resp.status_code}: {endpoint}")
         return None
     return resp.json()
 
@@ -103,10 +111,32 @@ def get_username(token):
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".collection_cache.json")
 
 
+# The collection view's web server runs in a background thread and shares the
+# in-memory collection with the terminal UI, so cache writes are serialised.
+_cache_lock = threading.RLock()
+_data_version = [0]  # bumped on every cache write; the web view polls it
+
+
+def data_version():
+    return _data_version[0]
+
+
+def bump_data_version():
+    _data_version[0] += 1
+
+
+def _atomic_json_dump(obj, path):
+    tmp = path + ".tmp"
+    with open(tmp, 'w') as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
 def save_cache(collection):
-    """Save collection to local JSON cache."""
-    with open(CACHE_PATH, 'w') as f:
-        json.dump(collection, f)
+    """Save collection to local JSON cache (atomically)."""
+    with _cache_lock:
+        _atomic_json_dump(collection, CACHE_PATH)
+        bump_data_version()
 
 
 def load_cache():
@@ -167,6 +197,16 @@ def fetch_collection_pages(token, username, max_pages=None, quiet=False):
                 "instance_id": item.get("instance_id"),
                 "folder_id": item.get("folder_id", 0),
                 "collection_fields": fields_map,
+                # Catalog numbers of every label on the release (for the
+                # scanner). Discogs uses "none" when there isn't one.
+                "catnos": _clean_catnos(lb.get("catno") for lb in labels),
+                # None (not []) when the API omits the key, so "unknown"
+                # stays distinguishable from "release has no styles".
+                "genres": info.get("genres"),
+                "styles": info.get("styles"),
+                "thumb": info.get("thumb") or "",
+                "formats": _format_names(info.get("formats")),
+                "date_added": item.get("date_added", ""),
             })
 
         # Progress bar (skip in quiet mode, e.g. during interactive refresh)
@@ -189,6 +229,26 @@ def fetch_collection_pages(token, username, max_pages=None, quiet=False):
     return collection
 
 
+def _clean_catnos(values):
+    """De-duplicated catalog numbers, without Discogs' 'none' placeholder."""
+    out = []
+    for v in values:
+        v = (v or "").strip()
+        if v and normalize_catno(v) not in ("", "none", "na") and v not in out:
+            out.append(v)
+    return out
+
+
+def _format_names(formats):
+    """'Vinyl, LP, Album' style summary of a release's formats."""
+    parts = []
+    for f in formats or []:
+        for p in [f.get("name")] + list(f.get("descriptions") or []):
+            if p and p not in parts:
+                parts.append(p)
+    return ", ".join(parts)
+
+
 def get_collection_size(token, username):
     """Quick check: how many items does the API say are in the collection?"""
     data = api_get(
@@ -201,9 +261,20 @@ def get_collection_size(token, username):
     return 0
 
 
-def load_collection(token, username):
-    """Load collection: use cache if available, refresh page 1 for new additions."""
+def load_collection(token, username, full_refresh=False):
+    """Load collection: use cache if available, refresh page 1 for new additions.
+
+    A cache written before catalog numbers were captured is re-fetched in
+    full once, so the scanner and the collection view have the data they need.
+    """
     cached = load_cache()
+    stale = None
+    if cached and full_refresh:
+        print("  Full refresh requested — re-fetching the whole collection...")
+        stale, cached = cached, None
+    elif cached and any("catnos" not in r for r in cached):
+        print("  Cache predates catalog numbers — re-fetching the whole collection once...")
+        stale, cached = cached, None
     if cached:
         # Verify cache is reasonably complete (not a partial save from a failed load)
         api_total = get_collection_size(token, username)
@@ -227,10 +298,26 @@ def load_collection(token, username):
         return cached
 
     # No cache — full fetch
-    print("  First run, fetching full collection...")
+    if not full_refresh and not os.path.exists(CACHE_PATH):
+        print("  First run, fetching full collection...")
     collection = fetch_collection_pages(token, username)
-    save_cache(collection)
+    if not collection and stale:
+        print("  Fetch failed — using the existing cache for now.")
+        return stale
+    if stale:
+        _carry_over_local_data(stale, collection)
+    if collection:
+        save_cache(collection)
     return collection
+
+
+def _carry_over_local_data(old, new):
+    """Keep locally learned data (barcodes matched by the scanner) across a refetch."""
+    by_key = {(r.get("release_id"), r.get("instance_id")): r for r in old}
+    for r in new:
+        prev = by_key.get((r.get("release_id"), r.get("instance_id")))
+        if prev and prev.get("scanned_codes"):
+            r["scanned_codes"] = prev["scanned_codes"]
 
 
 def refresh_collection(token, username, existing):
@@ -368,6 +455,23 @@ def strip_print_marker(text):
     if not text:
         return text
     return PRINT_MARKER_RE.sub("", str(text)).rstrip()
+
+
+def split_print_marker(text):
+    """Split notes into (body, marker_line). marker_line is '' when absent."""
+    text = _normalize_newlines(text or "")
+    m = PRINT_MARKER_RE.search(text)
+    if not m:
+        return text, ""
+    return text[:m.start()].rstrip(), m.group(0).strip()
+
+
+def join_print_marker(body, marker):
+    """Inverse of split_print_marker: keep the marker as the last line."""
+    body = (body or "").rstrip()
+    if not marker:
+        return body
+    return f"{body}\n{marker}" if body else marker
 
 
 def _printed_value_for(meta, date_str):
@@ -716,16 +820,77 @@ def _normalize_newlines(text):
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-# === Fetch release details ===
+# === Fetch release details (with a local per-release cache) ===
+#
+# /releases/{id} is the only place Discogs exposes country and barcodes, so
+# every response is kept in .release_cache.json. The scanner uses the cached
+# barcodes, and the collection view fills in missing styles from it.
+
+RELEASE_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".release_cache.json")
+_release_cache = None
+
+
+def load_release_cache():
+    """{str(release_id): {country, genres, styles, barcodes, catnos, fetched_at}}."""
+    global _release_cache
+    if _release_cache is None:
+        _release_cache = {}
+        if os.path.exists(RELEASE_CACHE_PATH):
+            try:
+                with open(RELEASE_CACHE_PATH) as f:
+                    _release_cache = json.load(f) or {}
+            except (json.JSONDecodeError, OSError):
+                _release_cache = {}
+    return _release_cache
+
+
+def save_release_cache():
+    with _cache_lock:
+        _atomic_json_dump(load_release_cache(), RELEASE_CACHE_PATH)
+        bump_data_version()
+
+
+def _release_info_from_api(data):
+    barcodes = []
+    for ident in data.get("identifiers") or []:
+        if (ident.get("type") or "").lower() == "barcode":
+            v = (ident.get("value") or "").strip()
+            if v and v not in barcodes:
+                barcodes.append(v)
+    return {
+        "country": data.get("country") or "",
+        "genres": data.get("genres") or [],
+        "styles": data.get("styles") or [],
+        "barcodes": barcodes,
+        "catnos": _clean_catnos(lb.get("catno") for lb in data.get("labels") or []),
+        "fetched_at": datetime.now().strftime("%Y-%m-%d"),
+    }
+
+
+def fetch_release_info(release_id, token, quiet=False, save=True):
+    """GET /releases/{id}, store the useful bits in the release cache. Returns dict or None."""
+    data = api_get(f"/releases/{release_id}", token, quiet=quiet)
+    if not data:
+        return None
+    info = _release_info_from_api(data)
+    with _cache_lock:
+        load_release_cache()[str(release_id)] = info
+    if save:
+        try:
+            save_release_cache()
+        except OSError as e:
+            if not quiet:
+                print(f"  warning: release cache save failed: {e}")
+    return info
+
 
 def fetch_release_details(release_id, token):
-    """Fetch country and styles from Discogs release endpoint."""
-    data = api_get(f"/releases/{release_id}", token)
-    if not data:
+    """Fetch country and styles from Discogs release endpoint (always fresh)."""
+    info = fetch_release_info(release_id, token)
+    if not info:
         return "N/A", "N/A"
-    country = data.get("country", "N/A")
-    styles = data.get("styles", [])[:3]
-    return country, ", ".join(styles) if styles else "N/A"
+    styles = info["styles"][:3]
+    return info["country"] or "N/A", ", ".join(styles) if styles else "N/A"
 
 
 def fetch_instance_notes(username, folder_id, release_id, instance_id, token):
@@ -771,16 +936,235 @@ def format_collection_notes(text):
 def validate_release_id(input_str):
     """Validate input as a release ID or Discogs URL. Returns int or None."""
     input_str = input_str.strip()
-    url_match = re.search(
-        r'https?://(?:www\.)?discogs\.com/(?:[^/]+/)*release/(\d+)(?:-[^/]*)?',
-        input_str,
-    )
+    url_match = DISCOGS_RELEASE_URL_RE.search(input_str)
     if url_match:
         return int(url_match.group(1))
     try:
         return int(input_str)
     except ValueError:
         return None
+
+
+# === Catalog-number / barcode scanner ===
+#
+# A USB/Bluetooth barcode scanner "types" the code and presses Enter. The
+# code is matched against the catalog numbers captured in the collection
+# cache (normalised: case, spaces, dashes, dots and other punctuation are
+# ignored, so "WARP CD 123" == "warpcd123"), against barcodes from the
+# per-release cache, and — only if nothing local matches — against the
+# Discogs database search, intersected with the collection.
+
+DISCOGS_RELEASE_URL_RE = re.compile(
+    r'https?://(?:www\.)?discogs\.com/(?:[^/]+/)*release/(\d+)(?:-[^/]*)?'
+)
+
+
+def normalize_catno(text):
+    """Lowercase, strip accents and everything that isn't a letter or digit."""
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKD", str(text))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r'[^0-9a-z]', '', text.casefold())
+
+
+def normalize_barcode(text):
+    """Digits only, without leading zeros (so UPC-A == the same EAN-13)."""
+    digits = re.sub(r'\D', '', str(text or ""))
+    return digits.lstrip("0")
+
+
+def _looks_numeric(code):
+    return bool(re.fullmatch(r'[\d\s-]+', code)) and any(c.isdigit() for c in code)
+
+
+def _record_key(rec):
+    return (rec.get("release_id"), rec.get("instance_id"))
+
+
+def find_records_by_code(code, collection, release_cache=None, token=None, use_api=True):
+    """Resolve a scanned/typed code to collection records.
+
+    Returns a list of (record, how) where how is one of "release id",
+    "catno", "barcode", "discogs search" or "similar catno". Exact local
+    matches win; the Discogs search (one or two API calls) runs only when
+    nothing local matched (and only for codes containing a digit); "similar
+    catno" (substring) is the last resort, also only for codes with a digit.
+    """
+    code = (code or "").strip()
+    if not code:
+        return []
+    out, seen = [], set()
+
+    def add(rec, how):
+        k = _record_key(rec)
+        if k not in seen:
+            seen.add(k)
+            out.append((rec, how))
+
+    url = DISCOGS_RELEASE_URL_RE.search(code)
+    if url:
+        rid = int(url.group(1))
+        for r in collection:
+            if r.get("release_id") == rid:
+                add(r, "release id")
+        return out
+
+    norm = normalize_catno(code)
+    if not norm:
+        return out
+    numeric = _looks_numeric(code)
+    barcode = normalize_barcode(code) if numeric else ""
+
+    if numeric:
+        rid = int(re.sub(r'\D', '', code))
+        for r in collection:
+            if r.get("release_id") == rid:
+                add(r, "release id")
+
+    for r in collection:
+        if any(normalize_catno(c) == norm for c in r.get("catnos") or []):
+            add(r, "catno")
+
+    if barcode:
+        release_cache = release_cache or {}
+        for r in collection:
+            codes = list(r.get("scanned_codes") or [])
+            info = release_cache.get(str(r.get("release_id")))
+            if info:
+                codes += info.get("barcodes") or []
+            if any(normalize_barcode(b) == barcode for b in codes):
+                add(r, "barcode")
+
+    if out:
+        return out
+
+    # Catalog numbers practically always contain a digit; plain words
+    # ("aphex twin" + Enter) aren't worth an API call.
+    if token and use_api and any(c.isdigit() for c in norm):
+        by_rid = {}
+        for r in collection:
+            by_rid.setdefault(r.get("release_id"), []).append(r)
+        queries = []
+        if barcode and len(barcode) >= 7:
+            queries.append(("barcode", "barcode"))
+        queries.append(("catno", "discogs search"))
+        for param, how in queries:
+            data = api_get("/database/search", token, quiet=True, params={
+                param: code, "type": "release", "per_page": 100,
+            })
+            hits = [h.get("id") for h in (data or {}).get("results", [])]
+            found = [r for rid in hits for r in by_rid.get(rid, [])]
+            for r in found:
+                add(r, "barcode" if param == "barcode" else how)
+                if param == "barcode":
+                    # Remember it so the next scan of this record is offline
+                    sc = r.setdefault("scanned_codes", [])
+                    if code not in sc:
+                        sc.append(code)
+            if found:
+                if param == "barcode":
+                    try:
+                        save_cache(collection)
+                    except OSError:
+                        pass
+                return out
+
+    if not out and any(c.isdigit() for c in norm) and len(norm) >= 4:
+        for r in collection:
+            for c in r.get("catnos") or []:
+                nc = normalize_catno(c)
+                if len(nc) >= 4 and (norm in nc or nc in norm):
+                    add(r, "similar catno")
+                    break
+    return out
+
+
+class PrintQueue:
+    """Records selected for the next print batch.
+
+    Shared between the terminal prompt and the collection view (which runs
+    in a background thread), hence the lock. Records are keyed by
+    (release_id, instance_id) so two copies of a release are distinct.
+    """
+
+    def __init__(self):
+        self._items = []
+        self._lock = threading.RLock()
+
+    def add(self, rec):
+        with self._lock:
+            if self.contains(rec):
+                return False
+            self._items.append(rec)
+            bump_data_version()
+            return True
+
+    def remove(self, rec):
+        with self._lock:
+            k = _record_key(rec)
+            before = len(self._items)
+            self._items = [r for r in self._items if _record_key(r) != k]
+            changed = len(self._items) != before
+            if changed:
+                bump_data_version()
+            return changed
+
+    def contains(self, rec):
+        with self._lock:
+            k = _record_key(rec)
+            return any(_record_key(r) == k for r in self._items)
+
+    def keys(self):
+        with self._lock:
+            return {_record_key(r) for r in self._items}
+
+    def items(self):
+        with self._lock:
+            return list(self._items)
+
+    def drain(self):
+        with self._lock:
+            items, self._items = self._items, []
+            if items:
+                bump_data_version()
+            return items
+
+    def __len__(self):
+        with self._lock:
+            return len(self._items)
+
+
+PRINT_QUEUE = PrintQueue()
+
+
+def write_record_field(record, field_id, value, token, username, collection):
+    """POST one field to Discogs and patch the in-memory record + cache. Returns bool."""
+    ok = update_field_value(
+        token, username,
+        record["folder_id"], record["release_id"], record["instance_id"],
+        field_id, value,
+    )
+    if ok:
+        with _cache_lock:
+            record.setdefault("collection_fields", {})[str(field_id)] = value
+        try:
+            save_cache(collection)
+        except Exception as e:
+            sys.stdout.write(f"\n  \033[33mwarning: cache save failed: {e}\033[0m")
+    return ok
+
+
+def view_context(token, username):
+    """Field ids + print history the status helpers in collection_view need."""
+    fields = get_field_definitions(token, username)
+    logged = printed_dates_by_release()
+    return collection_view.StatusContext(
+        notes_fid=find_field_id(fields, "notes"),
+        style_fid=find_field_id(fields, "genre", "style"),
+        printed_date=lambda r: logged.get(r.get("release_id")) or record_printed_date(r, fields),
+        release_cache=load_release_cache(),
+    )
 
 
 # === Build label data ===
@@ -1149,12 +1533,18 @@ def prompt_sale_status(record, token, username, collection):
     return f"\033[31m✗\033[0m {caption}: {msg}"
 
 
-def edit_record_fields(record, token, username, collection):
+def edit_record_fields(record, token, username, collection, allow_queue=False, note=""):
     """Inline edit panel for a single collection record.
 
     Lets the user edit the Collection Notes and Collection Genre/Style fields,
     POSTs the changes back to Discogs in place (no delete/re-add), and patches
     both the in-memory record and the on-disk collection cache.
+
+    The '[Label printed …]' marker (if any) is kept out of the notes editor
+    and re-attached as the last line on save, so appending never buries it.
+
+    With allow_queue=True (scanner flow) the panel offers [p] to queue the
+    record for printing; returns "queue" in that case, else None.
     """
     fields = get_field_definitions(token, username)
     notes_fid = find_field_id(fields, "notes")
@@ -1169,7 +1559,7 @@ def edit_record_fields(record, token, username, collection):
 
     if notes_fid is None and genre_fid is None and sale_fid is None and not extra_dropdowns:
         sys.stdout.write("  No editable fields found in your Discogs collection.\n")
-        return
+        return None
 
     cached = record.setdefault("collection_fields", {})
     artist = clean_name(record["artist"])
@@ -1180,13 +1570,33 @@ def edit_record_fields(record, token, username, collection):
         name = meta.get("name", "?")
         return f"{name} ({meta.get('type', 'textarea')})"
 
+    def _save(fid, value):
+        sys.stdout.write("  Saving to Discogs… ")
+        sys.stdout.flush()
+        if write_record_field(record, fid, value, token, username, collection):
+            sys.stdout.write("\033[32m✓ saved\033[0m\n")
+        else:
+            sys.stdout.write("\033[31m✗ failed\033[0m\n")
+
     while True:
+        ctx = view_context(token, username)
+        _, info = collection_view.record_status(record, ctx)
+        suggestion = info["suggestion"] if genre_fid is not None and not info["style"] else ""
+
         sys.stdout.write("\r\033[J\n")
         sys.stdout.write(f"  \033[1mEdit:\033[0m {artist} — {title}\n")
+        meta_line = " · ".join(x for x in (
+            record.get("label", ""), ", ".join(record.get("catnos") or []),
+            str(record.get("year") or ""), note) if x)
+        if meta_line:
+            sys.stdout.write(f"  \033[2m{meta_line}\033[0m\n")
+        styles = info["styles"] or info["genres"] or []
+        sys.stdout.write(f"  Status: {collection_view.status_line(record, ctx)}"
+                         + (f"   \033[2mDiscogs: {', '.join(styles)}\033[0m" if styles else "") + "\n")
         sys.stdout.write("  " + "─" * 56 + "\n")
         menu = []
         if notes_fid is not None:
-            cur = (cached.get(str(notes_fid), "") or "").replace("\n", " ⏎ ")
+            cur = split_print_marker(cached.get(str(notes_fid), ""))[0].replace("\n", " ⏎ ")
             preview = (cur[:48] + "…") if len(cur) > 48 else cur
             menu.append(("notes", notes_fid))
             sys.stdout.write(f"  [{len(menu)}] {_label(notes_fid):<32} : {preview}\n")
@@ -1203,6 +1613,10 @@ def edit_record_fields(record, token, username, collection):
             sys.stdout.write(f"  [{len(menu)}] {_label(fid):<32} : {cached.get(str(fid), '')}\n")
         if sale_fid is None:
             sys.stdout.write("  \033[2m(no 'For sale' field — create one on Discogs: Collection → Settings → Custom fields)\033[0m\n")
+        if suggestion:
+            sys.stdout.write(f"  [s] Set {fields[genre_fid]['name']} to '{suggestion}' (the only Discogs style)\n")
+        if allow_queue:
+            sys.stdout.write("  [p] Queue for printing and go back\n")
         sys.stdout.write("  " + "─" * 56 + "\n")
         sys.stdout.write(f"  Pick a field (1-{len(menu)}), or Enter to go back: ")
         sys.stdout.flush()
@@ -1210,7 +1624,17 @@ def edit_record_fields(record, token, username, collection):
         ch = _getch()
         if ch in _KEY_ENTER or ch == _KEY_CTRL_C:
             sys.stdout.write("\n")
-            return
+            return None
+        if allow_queue and ch in ("p", "P"):
+            sys.stdout.write("\n")
+            return "queue"
+        if suggestion and ch in ("s", "S"):
+            sys.stdout.write("s\n\n")
+            if (fields.get(genre_fid) or {}).get("type") == "dropdown":
+                sys.stdout.write("  \033[33mThe style field is a dropdown — set it on the Discogs web UI.\033[0m\n")
+                continue
+            _save(genre_fid, suggestion)
+            continue
         if not ch.isdigit():
             continue
         idx = int(ch) - 1
@@ -1226,12 +1650,15 @@ def edit_record_fields(record, token, username, collection):
         current = cached.get(str(fid), "")
         if meta.get("type") == "dropdown" or kind == "sale":
             opts = sale_status_options(meta) if kind == "sale" else (meta.get("options") or [])
-            new_value = _pick_option(meta.get("name", "?"), opts, current)
+            new_value = check = _pick_option(meta.get("name", "?"), opts, current)
         elif kind == "notes":
-            new_value = _edit_notes(current)
+            body, marker = split_print_marker(current)
+            new_body = _edit_notes(body)
+            new_value = None if new_body is None else join_print_marker(new_body, marker)
+            check = new_body
         else:
             pool = gather_genre_pool(collection, genre_fid)
-            new_value = _edit_genre(current, pool)
+            new_value = check = _edit_genre(current, pool)
 
         if new_value is None:
             sys.stdout.write("  \033[2m(cancelled)\033[0m\n")
@@ -1239,26 +1666,76 @@ def edit_record_fields(record, token, username, collection):
         if new_value == current:
             sys.stdout.write("  \033[2m(no change)\033[0m\n")
             continue
-        if not new_value.strip():
+        if not check.strip():
             sys.stdout.write("  \033[33mDiscogs API can't clear a field — type a new value to overwrite.\033[0m\n")
             continue
+        _save(fid, new_value)
 
-        sys.stdout.write("  Saving to Discogs… ")
-        sys.stdout.flush()
-        ok = update_field_value(
-            token, username,
-            record["folder_id"], record["release_id"], record["instance_id"],
-            fid, new_value,
-        )
-        if ok:
-            cached[str(fid)] = new_value
-            try:
-                save_cache(collection)
-            except Exception as e:
-                sys.stdout.write(f"\n  \033[33mwarning: cache save failed: {e}\033[0m")
-            sys.stdout.write("\033[32m✓ saved\033[0m\n")
-        else:
-            sys.stdout.write("\033[31m✗ failed\033[0m\n")
+
+class ViewBackend:
+    """Adapter between collection_view's web server and this script's helpers."""
+
+    def __init__(self, collection, token, username, queue):
+        self.collection = collection
+        self.token = token
+        self.username = username
+        self.queue = queue
+
+    def context(self):
+        return view_context(self.token, self.username)
+
+    def version(self):
+        return data_version()
+
+    def genre_pool(self):
+        fields = get_field_definitions(self.token, self.username)
+        return gather_genre_pool(self.collection, find_field_id(fields, "genre", "style"))
+
+    def _field(self, *keywords):
+        fields = get_field_definitions(self.token, self.username)
+        fid = find_field_id(fields, *keywords)
+        if fid is None:
+            return None, "field not found in your Discogs collection"
+        if (fields.get(fid) or {}).get("type") == "dropdown":
+            return None, f"'{fields[fid]['name']}' is a dropdown field; set it on Discogs"
+        return fid, None
+
+    def set_notes(self, rec, body):
+        fid, err = self._field("notes")
+        if fid is None:
+            return False, err
+        _, marker = split_print_marker((rec.get("collection_fields") or {}).get(str(fid), ""))
+        value = join_print_marker(body, marker)
+        ok = write_record_field(rec, fid, value, self.token, self.username, self.collection)
+        return ok, None if ok else "Discogs rejected the write"
+
+    def set_style(self, rec, value):
+        fid, err = self._field("genre", "style")
+        if fid is None:
+            return False, err
+        ok = write_record_field(rec, fid, value, self.token, self.username, self.collection)
+        return ok, None if ok else "Discogs rejected the write"
+
+    def fetch_details(self, release_id):
+        return fetch_release_info(release_id, self.token, quiet=True, save=False)
+
+    def save_details(self):
+        save_release_cache()
+
+
+_view_server = None
+
+
+def open_collection_view(collection, token, username, queue=None, open_browser=True):
+    """Start (once) and open the collection view. Returns its URL."""
+    global _view_server
+    if _view_server is None:
+        backend = ViewBackend(collection, token, username, queue or PRINT_QUEUE)
+        port = int(os.environ.get("DISCOGS_VIEW_PORT", "0") or 0)
+        _view_server = collection_view.CollectionViewServer(backend, port=port)
+    if open_browser:
+        return _view_server.open_in_browser()
+    return _view_server.start()
 
 
 # === Interactive search & selection ===
@@ -1294,15 +1771,50 @@ def _getch():
     return ch
 
 
-def get_release_ids(collection, token, username):
-    """Interactive input with live search. Returns list of collection record dicts."""
-    selected = []
-    selected_ids = set()
+SCAN_ACTIONS = ("edit", "select")
+# Keys arriving faster than this are a barcode scanner "typing", not a human:
+# digits in such a burst are text, never a "pick result N" shortcut.
+SCAN_BURST_SECONDS = 0.035
+
+
+def _pick_record(hits, code):
+    """Blocking pick list for an ambiguous scan. Returns (rec, how) or None."""
+    hits = hits[:10]
+    sys.stdout.write("\r\033[J\n")
+    sys.stdout.write(f"  \033[1m{len(hits)} records match '{code}':\033[0m\n")
+    for i, (r, how) in enumerate(hits):
+        catno = ", ".join(r.get("catnos") or [])
+        sys.stdout.write(
+            f"  [{i}] {r['artist']} - {r['title']} \033[2m({r.get('label', '')}"
+            f"{' · ' + catno if catno else ''}{' · ' + str(r['year']) if r.get('year') else ''}"
+            f" · {how})\033[0m\n"
+        )
+    sys.stdout.write(f"  Pick 0-{len(hits) - 1}, any other key to cancel: ")
+    sys.stdout.flush()
+    ch = _getch()
+    sys.stdout.write("\n")
+    if ch.isdigit() and int(ch) < len(hits):
+        return hits[int(ch)]
+    return None
+
+
+def get_release_ids(collection, token, username, queue=None, scan_action="edit"):
+    """Interactive input with live search and catalog-number scanning.
+
+    Selections go into `queue` (default: the shared PRINT_QUEUE, which the
+    collection view also writes to). Returns the drained list of records.
+    """
+    queue = PRINT_QUEUE if queue is None else queue
+    if scan_action not in SCAN_ACTIONS:
+        scan_action = "edit"
     buf = ""
     matches = []
     status_msg = ""
-    edit_mode = False  # Ctrl+E sets this; next digit picks a match to edit
-    sale_mode = False  # Ctrl+F sets this; next digit sets that match's sale status
+    edit_mode = False   # Ctrl+E sets this; next digit picks a match to edit
+    sale_mode = False   # Ctrl+F sets this; next digit sets that match's sale status
+    scan_mode = False   # Ctrl+B: no live search, every Enter is a scan
+    last_key_at = 0.0
+    burst = False       # current buffer arrived as a scanner burst
 
     # Print history: local log, plus whatever is already marked on Discogs
     fields = get_field_definitions(token, username)
@@ -1316,15 +1828,20 @@ def get_release_ids(collection, token, username):
         sys.stdout.write(s)
         sys.stdout.flush()
 
-    def _mode_hint():
-        if edit_mode:
-            return "[edit which? 0-4] "
-        if sale_mode:
-            return "[for sale: which? 0-4] "
-        return ""
-
     def _has_letters():
         return any(c.isalpha() for c in buf)
+
+    def _prompt():
+        tags = []
+        if scan_mode:
+            tags.append(f"\033[36m[scan → {scan_action}]\033[0m")
+        if edit_mode:
+            tags.append("[edit which? 0-4]")
+        if sale_mode:
+            tags.append("[status: which? 0-4]")
+        if len(queue):
+            tags.append(f"[{len(queue)} selected]")
+        return (" ".join(tags) + " " if tags else "") + f"> {buf}"
 
     def _redraw():
         nonlocal matches
@@ -1333,16 +1850,14 @@ def get_release_ids(collection, token, username):
         if status_msg:
             _write(f"  {status_msg}\n")
 
-        edit_hint = _mode_hint()
-        count = f"[{len(selected)} selected] " if selected else ""
-        _write(f"{edit_hint}{count}> {buf}")
+        _write(_prompt())
 
         results = []
-        if _has_letters():
+        if _has_letters() and not scan_mode:
             matches = search_collection(buf, collection, 5)
+            selected_keys = queue.keys()
             for i, r in enumerate(matches):
-                rid = r["release_id"]
-                added = " *" if rid in selected_ids else ""
+                added = " *" if _record_key(r) in selected_keys else ""
                 results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}{_printed_tag(r)}{sale_status_tag(record_sale_status(r, fields))}")
         else:
             matches = []
@@ -1352,20 +1867,58 @@ def get_release_ids(collection, token, username):
             for line in results:
                 _write(f"  {line}\n")
             _write(f"\033[{len(results) + 1}A")
-            edit_hint = _mode_hint()
-            count = f"[{len(selected)} selected] " if selected else ""
-            _write(f"\r{edit_hint}{count}> {buf}")
+            _write(f"\r{_prompt()}")
 
         sys.stdout.flush()
 
-    print("\nType to search (artist/title/label), or paste release IDs/URLs.")
-    print("Press 0-4 to pick a search result. Ctrl+E then 0-4 to edit notes/genre/sale status.")
-    print("Ctrl+F then 0-4 to set a record's sale status (For sale / Sold / Keep).")
-    print("Ctrl+R to refresh collection. Enter on empty line to finish.\n")
+    def _select(rec):
+        if queue.add(rec):
+            return f"+ {rec['artist']} - {rec['title']}"
+        return f"(already added: {rec['artist']} - {rec['title']})"
+
+    def _handle_code(code, scanned):
+        """Enter on a non-empty line: release ID/URL, catalog number or barcode."""
+        _write(f"\r\033[J  Looking up '{code}'…")
+        hits = find_records_by_code(code, collection, load_release_cache(), token)
+        if not hits:
+            if DISCOGS_RELEASE_URL_RE.search(code):
+                return f"Release {validate_release_id(code)} not found in collection."
+            return f"No release ID, catalog number or barcode '{code}' in your collection."
+        if len(hits) == 1 and hits[0][1] != "similar catno":
+            rec, how = hits[0]
+        else:
+            picked = _pick_record(hits, code)
+            if picked is None:
+                return "(scan cancelled)"
+            rec, how = picked
+        # A typed release ID/URL keeps its old meaning: add to the selection
+        if how == "release id" and not scanned:
+            return _select(rec)
+        ctx = view_context(token, username)
+        if scan_action == "select":
+            return f"{_select(rec)}  {collection_view.status_line(rec, ctx)}  \033[2m({how})\033[0m"
+        _write("\r\033[J")
+        result = edit_record_fields(rec, token, username, collection,
+                                    allow_queue=True, note=f"matched by {how}")
+        if result == "queue":
+            return _select(rec)
+        ctx = view_context(token, username)
+        return f"Done: {rec['artist']} - {rec['title']}  {collection_view.status_line(rec, ctx)}"
+
+    print("\nType to search (artist/title/label), paste release IDs/URLs, or scan a catalog number.")
+    print("Press 0-4 to pick a search result. Ctrl+E then 0-4 to edit notes/genre/tag.")
+    print("Ctrl+F then 0-4 to set a record's status (Tagged / To list / Listed / Sold).")
+    print("Enter on a catalog number / barcode opens its edit panel. Ctrl+B: scan mode, Tab: scan → edit/select.")
+    print("Ctrl+G: collection view in the browser. Ctrl+R: refresh. Enter on empty line to finish.\n")
+    if len(queue):
+        status_msg = f"{len(queue)} record(s) already queued."
     _redraw()
 
     while True:
         ch = _getch()
+        now = time.monotonic()
+        fast = (now - last_key_at) < SCAN_BURST_SECONDS
+        last_key_at = now
 
         # Ctrl+C
         if ch == '\x03':
@@ -1403,14 +1956,39 @@ def get_release_ids(collection, token, username):
             _redraw()
             continue
 
+        # Ctrl+B — toggle scan mode
+        if ch == '\x02':
+            scan_mode = not scan_mode
+            edit_mode = False
+            status_msg = ("Scan mode: scan a catalog number or barcode (Ctrl+B to leave)."
+                          if scan_mode else "Scan mode off.")
+            _redraw()
+            continue
+
+        # Tab — toggle what a scan does
+        if ch == '\t':
+            scan_action = SCAN_ACTIONS[(SCAN_ACTIONS.index(scan_action) + 1) % len(SCAN_ACTIONS)]
+            status_msg = f"A scan now {'opens the edit panel' if scan_action == 'edit' else 'adds to the selection'}."
+            _redraw()
+            continue
+
+        # Ctrl+G — collection view in the browser
+        if ch == '\x07':
+            try:
+                url = open_collection_view(collection, token, username, queue)
+                status_msg = f"Collection view: {url}"
+            except OSError as e:
+                status_msg = f"Could not start the collection view: {e}"
+            _redraw()
+            continue
+
         # Ctrl+R → refresh collection
         if ch == '\x12':
             _write("\r\033[J")
             _write("  Refreshing collection (page 1)...")
             sys.stdout.flush()
             refreshed = refresh_collection(token, username, collection)
-            collection.clear()
-            collection.extend(refreshed)
+            collection[:] = refreshed
             status_msg = f"Refreshed — {len(collection)} releases"
             _redraw()
             continue
@@ -1420,37 +1998,25 @@ def get_release_ids(collection, token, username):
             edit_mode = False
             sale_mode = False
             if not buf:
-                if selected:
+                if len(queue):
                     _write("\r\033[J\n")
                     break
                 status_msg = "Select at least one release."
                 _redraw()
                 continue
 
-            # Try as release ID or URL
-            rid = validate_release_id(buf)
-            if rid is not None:
-                if rid not in selected_ids:
-                    # Find in collection
-                    rec = next((r for r in collection if r["release_id"] == rid), None)
-                    if rec:
-                        selected.append(rec)
-                        selected_ids.add(rid)
-                        status_msg = f"+ {rec['artist']} - {rec['title']}"
-                    else:
-                        status_msg = f"Release {rid} not found in collection."
-                else:
-                    status_msg = f"(already added: {rid})"
-            else:
-                status_msg = f"'{buf}' — not a valid ID. Type text to search."
-
+            code = buf
+            scanned = scan_mode or (burst and fast and len(code) >= 3)
             buf = ""
+            burst = False
+            status_msg = _handle_code(code, scanned)
             _redraw()
             continue
 
         # Backspace
         if ch in ('\x7f', '\b'):
             buf = buf[:-1]
+            burst = False
             status_msg = ""
             _redraw()
             continue
@@ -1463,8 +2029,9 @@ def get_release_ids(collection, token, username):
         if not ch.isprintable():
             continue
 
-        # Digit 0-4 while search results showing → instant select (or edit, if armed)
-        if _has_letters() and matches and ch.isdigit():
+        # Digit 0-4 while search results showing → instant select (or edit, if armed).
+        # Not during a scanner burst: there the digit is part of the code.
+        if _has_letters() and matches and ch.isdigit() and not scan_mode and not (fast and burst):
             idx = int(ch)
             if 0 <= idx < len(matches):
                 r = matches[idx]
@@ -1481,13 +2048,7 @@ def get_release_ids(collection, token, username):
                     fields = get_field_definitions(token, username)  # may have been reloaded
                     _redraw()
                     continue
-                rid = r["release_id"]
-                if rid not in selected_ids:
-                    selected.append(r)
-                    selected_ids.add(rid)
-                    status_msg = f"+ {r['artist']} - {r['title']}"
-                else:
-                    status_msg = f"(already added: {r['artist']} - {r['title']})"
+                status_msg = _select(r)
                 buf = ""
                 _redraw()
                 continue
@@ -1498,12 +2059,14 @@ def get_release_ids(collection, token, username):
                 _redraw()
                 continue
 
-        # Normal character
+        # Normal character. A buffer counts as a scanner burst while every
+        # key after the first arrives within SCAN_BURST_SECONDS.
+        burst = (burst and fast) if buf else True
         buf += ch
         status_msg = ""
         _redraw()
 
-    return selected
+    return queue.drain()
 
 
 # === Preview ===
@@ -1647,7 +2210,21 @@ def print_labels(label_files):
 
 # === Main flow ===
 
+def parse_args(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(description="Discogs → Niimbot B1 label printer")
+    ap.add_argument("--view", "--grid", dest="view", action="store_true",
+                    help="open the collection view in the browser at startup")
+    ap.add_argument("--scan-action", choices=SCAN_ACTIONS,
+                    default=os.environ.get("DISCOGS_SCAN_ACTION", "edit"),
+                    help="what a scanned catalog number does (default: edit)")
+    ap.add_argument("--full-refresh", action="store_true",
+                    help="re-fetch the whole collection instead of only page 1")
+    return ap.parse_args(argv)
+
+
 def main():
+    args = parse_args()
     print("=" * 60)
     print("  DISCOGS LABEL PRINTER (API)")
     print("=" * 60)
@@ -1662,7 +2239,7 @@ def main():
 
     # 3. Load collection (cached locally, refreshes page 1 for new additions)
     print("\nLoading collection...")
-    collection = load_collection(token, username)
+    collection = load_collection(token, username, full_refresh=args.full_refresh)
 
     # Push any print records that failed to reach Discogs last time
     sync_pending_prints(token, username, collection)
@@ -1672,9 +2249,16 @@ def main():
     labels_dir = os.path.join('labels', f'labels-{current_date}')
     os.makedirs(labels_dir, exist_ok=True)
 
+    if args.view:
+        try:
+            url = open_collection_view(collection, token, username)
+            print(f"\nCollection view: {url}")
+        except OSError as e:
+            print(f"\nCould not start the collection view: {e}")
+
     while True:
         # 4. Interactive search & select
-        selected_records = get_release_ids(collection, token, username)
+        selected_records = get_release_ids(collection, token, username, scan_action=args.scan_action)
         print(f"\n{len(selected_records)} release(s) to process.")
 
         again = ''

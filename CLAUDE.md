@@ -11,9 +11,14 @@ Tool for generating and printing physical record labels from a Discogs vinyl col
 ```
 print_labels_api.py      — Main script (API-based workflow)
 generate_label_png.py    — Label layout engine (imported by main script)
+collection_view.py       — Tagging status per record + local web server for the collection grid
+collection_view.html     — The grid page (template; token injected at serve time)
+tests/                   — unittest suite (mocks requests; no token/printer needed)
+docs/demo_collection_view.py — Serves the grid with a fake collection (for screenshots)
 nimmy/                   — BLE printer library (local copy, modified from NiimPrintX)
 labels/                  — Generated label sessions (gitignored)
 .collection_cache.json   — Runtime collection cache (gitignored)
+.release_cache.json      — Per-release /releases/{id} cache: country, styles, barcodes (gitignored)
 print_log.jsonl          — Local log of printed labels + Discogs sync status (gitignored)
 tests/                   — unittest suite, `requests` + `_getch` mocked (python3 -m unittest discover -s tests)
 venv/                    — Python virtualenv (gitignored)
@@ -50,6 +55,21 @@ All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collec
 - Authenticated: uses personal token (`$DISCOGS_TOKEN`, else `~/.discogs_token`), handles 429 rate limiting with 60s backoff
 - Collection cache in `.collection_cache.json`, refreshes page 1 on each run
 
+### Collection cache fields
+Each record: `release_id`, `instance_id`, `folder_id`, `artist`, `title`, `label`, `year`, `collection_fields` ({str(field_id): value}), `catnos` (all labels' catalog numbers, "none" dropped), `genres`/`styles` (from basic_information; `None` = unknown, `[]` = none), `thumb`, `formats`, `date_added`, optional `scanned_codes` (barcodes matched via the Discogs search). A cache without `catnos` triggers a one-time full refetch in `load_collection()`; `--full-refresh` forces one. Cache writes are atomic and go through `_cache_lock` (the web server thread shares the collection).
+
+### Catalog-number scanner
+- `find_records_by_code()` resolves Enter-ed text: Discogs URL → release ID; digits → release ID; `normalize_catno()` exact match on `catnos`; `normalize_barcode()` match on release-cache barcodes + `scanned_codes`; only if nothing local matched, `/database/search` (barcode, then catno) intersected with the collection; last resort "similar catno" substring match (codes containing a digit)
+- In `get_release_ids()`: keys arriving < `SCAN_BURST_SECONDS` apart are a scanner burst, so digits there are text, not "pick result N". `Ctrl+B` scan mode disables live search; `Tab` toggles `scan_action` (`edit` → `edit_record_fields(..., allow_queue=True)`, or `select`). A typed (non-burst) release ID still just adds to the selection
+- Selection lives in `PRINT_QUEUE` (`PrintQueue`, thread-safe), shared with the web view; `get_release_ids()` returns `queue.drain()`
+- `edit_record_fields()` keeps the `[Label printed …]` marker out of the notes editor (`split_print_marker`/`join_print_marker`), offers `s` for the single-Discogs-style suggestion, `p` to queue (scanner flow)
+
+### Collection view (`collection_view.py`)
+- Status scale (worst → best): `missing_both`, `missing_style`, `missing_notes`, `easy`, `ready`, `printed` — `record_status()`; `easy` = has notes, no style, and Discogs has exactly one style (or no styles and one genre). Unknown styles never count as easy
+- `CollectionViewServer` (ThreadingHTTPServer on 127.0.0.1, random port or `DISCOGS_VIEW_PORT`) talks to Discogs only through `ViewBackend` in `print_labels_api.py`. Requests need the random token (`?t=` or `X-View-Token`). API: `GET /api/state`, `GET /api/version` (polled every 4s), `POST /api/edit {key, field: notes|style, value}`, `POST /api/queue {key, queued}`, `POST /api/details {stop?}` (background `/releases/{id}` fetch, 1.1s apart)
+- Opened with `Ctrl+G` or `--view`; dies with the script
+- `collection_view.py` must not import `print_labels_api` (the script runs as `__main__`, a second import would duplicate its globals)
+
 ### Print tracking
 - `print_labels()` returns only the label tuples that actually printed; `log_and_sync_printed()` appends them to `print_log.jsonl` and marks each on Discogs
 - Target: a custom field whose name contains printed/labeled/tagged (`find_printed_field_id`); fallback is a trailing `[Label printed DATE]` line in Notes, removed by `strip_print_marker()` before rendering
@@ -74,8 +94,11 @@ All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collec
 # Activate virtualenv
 source venv/bin/activate
 
-# Main workflow
+# Main workflow (--view opens the collection grid, --scan-action select, --full-refresh)
 python3 print_labels_api.py
+
+# Tests (mocked requests)
+python3 -m unittest discover -s tests -v
 
 # Test label layout only (generates labels/label_test.png + debug version with block outlines)
 python3 generate_label_png.py
@@ -84,7 +107,8 @@ python3 generate_label_png.py
 ### Interactive mode shortcuts
 - Type text to search by artist/title/label; press `0`–`4` to pick a result
 - Paste a release ID or Discogs URL and press Enter to add directly
-- `Ctrl+E` then `0`–`4` — edit panel (notes, genre, sale status, dropdown fields)
+- Enter on a catalog number / barcode (or a scanner burst) → edit panel, or add to selection with `--scan-action select` / `Tab`
+- `Ctrl+B` — scan mode; `Ctrl+G` — collection view in the browser; `Ctrl+E` then `0`–`4` — edit a result
 - `Ctrl+F` then `0`–`4` — set sale status (picker: `1`–`9`, `n`/`p` or arrows to page, Space = next option)
 - `Ctrl+R` — refresh collection (re-fetches page 1)
 - `Ctrl+U` — clear current input
