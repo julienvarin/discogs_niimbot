@@ -49,22 +49,22 @@ header { padding: 20px 24px 8px; max-width: 1500px; margin: 0 auto; }
 h1 { font-size: 20px; margin: 0 0 2px; font-weight: 650; }
 .sub { color: var(--muted); }
 .progress-head { display: flex; align-items: baseline; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
+.progress-head .clear { margin-left: auto; color: var(--muted); }
 .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--surface-2); margin: 10px 0; gap: 2px; }
+.bar {
+  display: flex; height: 34px; border-radius: 8px; overflow: hidden; margin: 10px 0 4px; gap: 2px;
+  border: 1px solid var(--border); background: var(--surface); padding: 2px;
+}
 .tip {
   position: fixed; z-index: 30; pointer-events: none; background: var(--text); color: var(--bg);
   font-size: 12.5px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; display: none;
 }
-.bar span { display: block; height: 100%; cursor: pointer; min-width: 0; transition: flex-grow .3s; }
-.legend { display: flex; flex-wrap: wrap; gap: 6px; }
-.chip {
-  display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border);
-  background: var(--surface); border-radius: 999px; padding: 4px 10px; cursor: pointer; user-select: none;
+.bar button {
+  display: block; height: 100%; min-width: 6px; padding: 0; border: 0; border-radius: 6px;
+  transition: flex-grow .3s, opacity .15s;
 }
-.chip .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
-.chip .n { font-variant-numeric: tabular-nums; color: var(--muted); }
-.chip[aria-pressed="true"] { border-color: var(--text); background: var(--surface-2); }
-.chip[aria-pressed="true"] .n { color: var(--text); }
+.bar button:hover { opacity: .85; }
+.bar.filtering button:not([aria-pressed="true"]) { opacity: .25; }
 
 .toolbar {
   position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--border);
@@ -152,14 +152,14 @@ dd { margin: 0; overflow-wrap: anywhere; }
   <div class="sub" id="sub">Loading…</div>
   <div class="progress-head">
     <span class="big" id="pct">–</span>
+    <button class="clear" id="clear-status" hidden>Show all</button>
   </div>
-  <div class="bar" id="bar" role="img" aria-label="Tagging progress"></div>
-  <div class="legend" id="legend"></div>
+  <div class="bar" id="bar" role="group" aria-label="Tagging progress — click a part to filter"></div>
   <div class="tip" id="tip"></div>
 </header>
 <div class="toolbar">
   <div class="toolbar-inner">
-    <input type="search" id="q" placeholder="Search artist, title, label, catalog no., notes…  ( / )" autocomplete="off">
+    <input type="search" id="q" placeholder="Search…" aria-label="Search" autocomplete="off">
     <select id="genre" aria-label="Genre filter"><option value="">All genres</option></select>
     <select id="sort" aria-label="Sort">
       <option value="added">Recently added</option>
@@ -235,22 +235,20 @@ function recount() {
   const counts = Object.fromEntries(statusOrder().map(k => [k, 0]));
   rows.forEach(r => counts[r.status]++);
   const tagged = counts.ready + counts.printed;
-  S.summary = { total: rows.length, counts, tagged, tagged_pct: rows.length ? Math.round(1000 * tagged / rows.length) / 10 : 0 };
+  S.summary = { total: rows.length, counts, tagged, tagged_pct: rows.length ? Math.round(100 * tagged / rows.length) : 0 };
 }
 
 function renderSummary() {
   const sm = S.summary;
   $("sub").textContent = `${S.username} · ${sm.total} records`;
   $("pct").textContent = `${sm.tagged_pct}% tagged`;
-  $("bar").innerHTML = S.statuses.filter(s => sm.counts[s.key]).map(s =>
-    `<span style="flex-grow:${sm.counts[s.key]};background:var(--s-${s.key})" data-s="${s.key}"
-      data-tip="${esc(s.label)} · ${sm.counts[s.key]} · ${Math.round(100 * sm.counts[s.key] / sm.total)}%"></span>`
-  ).join("");
-  $("legend").innerHTML = S.statuses.map(s => {
-    const n = sm.counts[s.key];
-    return `<span class="chip" role="button" tabindex="0" aria-pressed="${activeStatuses.has(s.key)}" data-s="${s.key}" title="${esc(s.help)}">
-      <span class="dot" style="background:var(--s-${s.key})"></span>${esc(s.label)} <span class="n">${n}</span></span>`;
+  $("bar").innerHTML = S.statuses.filter(s => sm.counts[s.key]).map(s => {
+    const tip = `${s.label} · ${sm.counts[s.key]} · ${Math.round(100 * sm.counts[s.key] / sm.total)}%`;
+    return `<button style="flex-grow:${sm.counts[s.key]};background:var(--s-${s.key})" data-s="${s.key}"
+      data-tip="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${activeStatuses.has(s.key)}"></button>`;
   }).join("");
+  $("bar").classList.toggle("filtering", activeStatuses.size > 0);
+  $("clear-status").hidden = !activeStatuses.size;
   if (!bulk) {  // while a bulk fill runs, the button is its Stop button
     const easy = sm.counts.easy;
     $("fill-easy").textContent = `Fill 1 click (${easy})`;
@@ -542,8 +540,7 @@ function toggleStatus(k) {
   renderSummary();
   applyFilters(false);
 }
-$("legend").addEventListener("click", e => { const c = e.target.closest(".chip"); if (c) toggleStatus(c.dataset.s); });
-$("legend").addEventListener("keydown", e => { const c = e.target.closest(".chip"); if (c && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleStatus(c.dataset.s); } });
+$("clear-status").onclick = () => { activeStatuses.clear(); renderSummary(); applyFilters(false); };
 $("bar").addEventListener("mousemove", e => {
   const t = e.target.dataset.tip, tip = $("tip");
   if (!t) { tip.style.display = "none"; return; }
@@ -552,7 +549,8 @@ $("bar").addEventListener("mousemove", e => {
   tip.style.top = (e.clientY + 16) + "px";
 });
 $("bar").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
-$("bar").addEventListener("click", e => { const s = e.target.dataset.s; if (s) { activeStatuses = new Set([s]); renderSummary(); applyFilters(false); } });
+// Click a part of the bar to filter by it; click more parts to combine, click again to drop
+$("bar").addEventListener("click", e => { const s = e.target.dataset.s; if (s) toggleStatus(s); });
 document.addEventListener("keydown", e => {
   const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (e.key === "Escape" && openKey) { closeDrawer(); return; }

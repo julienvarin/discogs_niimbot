@@ -258,7 +258,7 @@ class StatusTests(unittest.TestCase):
                 [rec(1, 1), rec(2, 2, notes="n", style="s"), rec(3, 3, notes="n", style="s")]]
         sm = cv.summarize(rows)
         self.assertEqual(sm["counts"]["ready"], 2)
-        self.assertEqual(sm["tagged_pct"], 66.7)
+        self.assertEqual(sm["tagged_pct"], 67)
 
 
 # ---------------------------------------------------------------- web server

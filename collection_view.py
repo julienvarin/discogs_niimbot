@@ -163,7 +163,7 @@ def summarize(rows):
         "total": total,
         "counts": counts,
         "tagged": tagged,
-        "tagged_pct": round(100.0 * tagged / total, 1) if total else 0.0,
+        "tagged_pct": round(100 * tagged / total) if total else 0,
     }
 
 

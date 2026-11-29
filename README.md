@@ -58,7 +58,7 @@ Press `Ctrl+G` at the prompt, or start with `python3 print_labels_api.py --view`
 | Ready | Everything filled in, no label yet |
 | Printed | A label has been printed (print log or the Discogs printed field/marker); shown greyed out |
 
-The top shows how much of the collection is tagged; hover the bar for each status's count and percentage. Click a status to filter by it. You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
+The top shows how much of the collection is tagged. Hover the bar for each status's count and percentage, and click a part of it to filter (click more parts to combine them, *Show all* to reset). You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
 
 Click a record to edit its Notes and Collection Style. Changes are saved to Discogs straight away, and *Save & next* moves to the next record in the current view. *Queue for printing* adds the record to the terminal's selection: press Enter on an empty line there to print. *Fill 1 click* writes the single Discogs style into every "1 click" record, about one per second, and you can stop it at any time.
 
