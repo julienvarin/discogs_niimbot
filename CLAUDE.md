@@ -14,6 +14,7 @@ generate_label_png.py    — Label layout engine (imported by main script)
 nimmy/                   — BLE printer library (local copy, modified from NiimPrintX)
 labels/                  — Generated label sessions (gitignored)
 .collection_cache.json   — Runtime collection cache (gitignored)
+print_log.jsonl          — Local log of printed labels + Discogs sync status (gitignored)
 venv/                    — Python virtualenv (gitignored)
 ```
 
@@ -47,6 +48,11 @@ All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collec
 ### Discogs API
 - Authenticated: uses personal token, handles 429 rate limiting with 60s backoff
 - Collection cache in `.collection_cache.json`, refreshes page 1 on each run
+
+### Print tracking
+- `print_labels()` returns only the label tuples that actually printed; `log_and_sync_printed()` appends them to `print_log.jsonl` and marks each on Discogs
+- Target: a custom field whose name contains printed/labeled/tagged (`find_printed_field_id`); fallback is a trailing `[Label printed DATE]` line in Notes, removed by `strip_print_marker()` before rendering
+- Unsynced log entries are retried at startup by `sync_pending_prints()`
 
 ### Printer
 - Niimbot B1 thermal label printer, 203 DPI, 384px max width

@@ -32,6 +32,15 @@ python3 print_labels_api.py
 4. A preview opens in Preview.app. You can then print all, pick specific labels by index, or skip.
 5. Labels are saved to `labels/labels-YYYY-MM-DD/`.
 
+### Print tracking
+
+Every label that prints is written to `print_log.jsonl`, and the record is then marked as printed on Discogs:
+
+- **Recommended:** create a custom field once on Discogs (Collection → Settings → Custom fields), type *Textarea*, named something like **Label Printed**. Any field whose name contains "printed", "labeled" or "tagged" works. The print date is written there. A *Dropdown* field works too, set to an option like "Yes".
+- **Without that field:** a `[Label printed YYYY-MM-DD]` line is kept at the end of the record's Notes. It's removed before the label is drawn, so it never shows up on the label itself.
+
+If Discogs can't be reached, the entry stays unsynced in the log and is retried the next time the tool starts. Search results show `[printed …]` next to records that already have a label.
+
 ### Keyboard shortcuts
 
 | Key | Action |

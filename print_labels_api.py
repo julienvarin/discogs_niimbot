@@ -331,6 +331,215 @@ def update_field_value(token, username, folder_id, release_id, instance_id, fiel
     return False
 
 
+# === Print tracking (local log + Discogs sync) ===
+#
+# Every successfully printed label is appended to a local JSONL log. After a
+# print batch, each printed record is marked on Discogs:
+#   1. If the collection has a custom field whose name contains "printed",
+#      "labeled"/"labelled" or "tagged" (create one once in Discogs →
+#      Collection → Settings → Custom fields, type "Textarea"), the print date
+#      is written there.
+#   2. Otherwise a single marker line is kept at the end of the Notes field.
+#      That line is stripped before the label is rendered, so it never shows
+#      up on a printed label.
+# Entries that fail to sync stay "synced": false in the log and are retried
+# on the next run.
+
+PRINT_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "print_log.jsonl")
+PRINTED_FIELD_KEYWORDS = ("printed", "labeled", "labelled", "tagged")
+PRINT_MARKER_PREFIX = "[Label printed"
+PRINT_MARKER_RE = re.compile(r'\s*\[Label printed[^\]]*\]\s*$', re.IGNORECASE)
+
+
+def find_printed_field_id(fields):
+    """Return the field_id of a dedicated 'printed' field, or None."""
+    for fid, meta in fields.items():
+        name = meta["name"].lower()
+        if any(k in name for k in PRINTED_FIELD_KEYWORDS):
+            return fid
+    return None
+
+
+def strip_print_marker(text):
+    """Remove the trailing '[Label printed …]' marker from a notes value."""
+    if not text:
+        return text
+    return PRINT_MARKER_RE.sub("", str(text)).rstrip()
+
+
+def _printed_value_for(meta, date_str):
+    """Value to write into the dedicated field (handles dropdown fields)."""
+    if meta.get("type") == "dropdown":
+        opts = meta.get("options") or []
+        for o in opts:
+            if o.strip().lower() in ("yes", "printed", "labeled", "labelled", "tagged", "done", "✓"):
+                return o
+        return opts[0] if opts else None
+    return date_str
+
+
+def load_print_log():
+    """Return list of log entries (dicts). Missing/corrupt lines are skipped."""
+    entries = []
+    if not os.path.exists(PRINT_LOG_PATH):
+        return entries
+    with open(PRINT_LOG_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return entries
+
+
+def _write_print_log(entries):
+    tmp = PRINT_LOG_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        for e in entries:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    os.replace(tmp, PRINT_LOG_PATH)
+
+
+def printed_dates_by_release(entries=None):
+    """{release_id: latest print date 'YYYY-MM-DD'} from the local log."""
+    if entries is None:
+        entries = load_print_log()
+    out = {}
+    for e in entries:
+        rid = e.get("release_id")
+        d = (e.get("printed_at") or "")[:10]
+        if rid is not None and d and d > out.get(rid, ""):
+            out[rid] = d
+    return out
+
+
+def record_printed_date(record, fields):
+    """Print date known for a record: dedicated field, notes marker, or None."""
+    cached = record.get("collection_fields") or {}
+    pfid = find_printed_field_id(fields) if fields else None
+    if pfid is not None:
+        v = (cached.get(str(pfid)) or "").strip()
+        if v:
+            return v
+    notes_fid = find_field_id(fields, "notes") if fields else None
+    if notes_fid is not None:
+        m = re.search(r'\[Label printed ([^\]]*)\]\s*$', cached.get(str(notes_fid)) or "", re.IGNORECASE)
+        if m:
+            return m.group(1).strip() or "yes"
+    return None
+
+
+def mark_printed_on_discogs(record, token, username, date_str):
+    """Mark one record as printed on Discogs. Returns (ok, where)."""
+    fields = get_field_definitions(token, username)
+    cached = record.setdefault("collection_fields", {})
+    args = (token, username, record["folder_id"], record["release_id"], record["instance_id"])
+
+    pfid = find_printed_field_id(fields)
+    if pfid is not None:
+        meta = fields.get(pfid) or {}
+        value = _printed_value_for(meta, date_str)
+        if value is None:
+            return False, f"field '{meta.get('name')}' (dropdown has no options)"
+        ok = update_field_value(*args, pfid, value)
+        if ok:
+            cached[str(pfid)] = value
+        return ok, f"field '{meta.get('name')}'"
+
+    notes_fid = find_field_id(fields, "notes")
+    if notes_fid is None:
+        return False, "no Notes or 'Printed' field found"
+    meta = fields.get(notes_fid) or {}
+    if meta.get("type") == "dropdown":
+        return False, f"field '{meta.get('name')}' is a dropdown"
+    current = strip_print_marker(_normalize_newlines(cached.get(str(notes_fid)) or ""))
+    marker = f"{PRINT_MARKER_PREFIX} {date_str}]"
+    value = f"{current}\n{marker}" if current else marker
+    ok = update_field_value(*args, notes_fid, value)
+    if ok:
+        cached[str(notes_fid)] = value
+    return ok, f"marker in '{meta.get('name')}'"
+
+
+def log_and_sync_printed(records, label_paths, token, username, collection):
+    """Append printed records to the local log, then push them to Discogs.
+
+    Also retries any earlier entries that never synced.
+    """
+    now = datetime.now().isoformat(timespec="seconds")
+    entries = load_print_log()
+    for rec, path in zip(records, label_paths):
+        entries.append({
+            "printed_at": now,
+            "release_id": rec["release_id"],
+            "instance_id": rec.get("instance_id"),
+            "folder_id": rec.get("folder_id"),
+            "artist": rec.get("artist"),
+            "title": rec.get("title"),
+            "label_file": path,
+            "synced": False,
+        })
+    _write_print_log(entries)
+    sync_pending_prints(token, username, collection, entries)
+
+
+def sync_pending_prints(token, username, collection, entries=None):
+    """Push every unsynced log entry to Discogs. Returns (ok_count, fail_count)."""
+    if entries is None:
+        entries = load_print_log()
+    pending = [e for e in entries if not e.get("synced")]
+    if not pending:
+        return 0, 0
+
+    by_instance = {(r["release_id"], r.get("instance_id")): r for r in collection}
+    by_release = {}
+    for r in collection:
+        by_release.setdefault(r["release_id"], r)
+
+    # One Discogs write per record, using the latest print date for it
+    latest = {}
+    for e in pending:
+        key = (e["release_id"], e.get("instance_id"))
+        if key not in latest or e["printed_at"] > latest[key]["printed_at"]:
+            latest[key] = e
+
+    print(f"\nMarking {len(latest)} record(s) as printed on Discogs...")
+    ok_count = fail_count = 0
+    done_keys = set()
+    for key, e in latest.items():
+        rec = by_instance.get(key) or by_release.get(e["release_id"])
+        caption = f"{e.get('artist')} - {e.get('title')}"
+        if rec is None:
+            print(f"  ✗ {caption}: no longer in collection — skipped")
+            done_keys.add(key)
+            fail_count += 1
+            continue
+        ok, where = mark_printed_on_discogs(rec, token, username, e["printed_at"][:10])
+        if ok:
+            print(f"  \033[32m✓\033[0m {caption}  ({where})")
+            done_keys.add(key)
+            ok_count += 1
+        else:
+            print(f"  \033[31m✗\033[0m {caption}  ({where}) — will retry next run")
+            fail_count += 1
+        time.sleep(1)  # stay under the API rate limit
+
+    synced_at = datetime.now().isoformat(timespec="seconds")
+    for e in entries:
+        if not e.get("synced") and (e["release_id"], e.get("instance_id")) in done_keys:
+            e["synced"] = True
+            e["synced_at"] = synced_at
+    _write_print_log(entries)
+    try:
+        save_cache(collection)
+    except Exception as ex:
+        print(f"  warning: cache save failed: {ex}")
+    return ok_count, fail_count
+
+
 def _normalize_newlines(text):
     """Collapse \\r\\n and bare \\r to \\n so the editor renders cleanly."""
     if not text:
@@ -437,7 +646,7 @@ def build_label_data(record, token, username):
         meta = fields.get(fid)
         field_name = (meta["name"] if meta else "").lower()
         if "notes" in field_name:
-            collection_note = format_collection_notes(value)
+            collection_note = format_collection_notes(strip_print_marker(value))
         elif "genre" in field_name or "style" in field_name:
             collection_style = value
 
@@ -835,6 +1044,14 @@ def get_release_ids(collection, token, username):
     status_msg = ""
     edit_mode = False  # Ctrl+E sets this; next digit picks a match to edit
 
+    # Print history: local log, plus whatever is already marked on Discogs
+    fields = get_field_definitions(token, username)
+    logged_dates = printed_dates_by_release()
+
+    def _printed_tag(r):
+        d = logged_dates.get(r["release_id"]) or record_printed_date(r, fields)
+        return f" \033[2m[printed {d}]\033[0m" if d else ""
+
     def _write(s):
         sys.stdout.write(s)
         sys.stdout.flush()
@@ -859,7 +1076,7 @@ def get_release_ids(collection, token, username):
             for i, r in enumerate(matches):
                 rid = r["release_id"]
                 added = " *" if rid in selected_ids else ""
-                results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}")
+                results.append(f"[{i}] {r['artist']} - {r['title']} ({r['label']}){added}{_printed_tag(r)}")
         else:
             matches = []
 
@@ -1062,20 +1279,28 @@ def resize_for_printer(src_path):
 
 
 async def _print_all(label_files):
-    """Connect once, print all labels sequentially, disconnect."""
+    """Connect once, print all labels sequentially, disconnect.
+
+    Returns the list of label tuples that printed successfully (may be a
+    partial list if the connection drops mid-batch).
+    """
     from nimmy.bluetooth import find_device
     from nimmy.printer import PrinterClient
 
     total = len(label_files)
+    printed = []
 
     print("  Scanning for printer...")
-    device = await find_device("b1")
-    printer = PrinterClient(device)
-
-    await printer.connect()
+    try:
+        device = await find_device("b1")
+        printer = PrinterClient(device)
+        await printer.connect()
+    except Exception as e:
+        print(f"  Error: could not connect to printer ({e}).")
+        return printed
     if not printer.transport.client or not printer.transport.client.is_connected:
         print("  Error: could not connect to printer.")
-        return False
+        return printed
     if not printer.char_uuid:
         await printer.find_characteristics()
 
@@ -1089,36 +1314,47 @@ async def _print_all(label_files):
         pass
 
     try:
-        for i, (_, caption, filepath) in enumerate(label_files):
+        for i, lf in enumerate(label_files):
+            _, caption, filepath = lf
             print(f"  [{i+1}/{total}] {caption}")
             img = resize_for_printer(filepath)
             await printer.print_image(img, density=3)
+            printed.append(lf)
             if i < total - 1:
                 await asyncio.sleep(0.5)
+    except Exception as e:
+        print(f"  Print error: {e}")
     finally:
-        await printer.disconnect()
+        try:
+            await printer.disconnect()
+        except Exception:
+            pass
         print(f"  Disconnected.")
 
-    return True
+    return printed
 
 
 def print_labels(label_files):
-    """Print all labels over a single Bluetooth connection."""
+    """Print labels over a single Bluetooth connection.
+
+    Returns the list of label tuples that actually printed.
+    """
     total = len(label_files)
     print(f"\nPrinting {total} label(s)...\n")
 
-    ok = asyncio.run(_print_all(label_files))
-    if ok:
+    printed = asyncio.run(_print_all(label_files))
+    while len(printed) < total:
+        remaining = [lf for lf in label_files if lf not in printed]
+        print(f"\n{len(printed)}/{total} printed. Check the Bluetooth connection.")
+        retry = input(f"Retry the remaining {len(remaining)}? (yes/no): ").strip().lower()
+        if retry not in ('y', 'yes'):
+            print("Unprinted labels are saved on disk.")
+            break
+        printed += asyncio.run(_print_all(remaining))
+
+    if printed and len(printed) == total:
         print("\nPrinting complete!")
-    else:
-        print("\nPrint failed. Check Bluetooth connection.")
-        retry = input("Retry? (yes/no): ").strip().lower()
-        if retry == 'yes':
-            ok = asyncio.run(_print_all(label_files))
-            if ok:
-                print("\nPrinting complete!")
-            else:
-                print("\nStill failing. Labels saved to disk.")
+    return printed
 
 
 # === Main flow ===
@@ -1139,6 +1375,9 @@ def main():
     # 3. Load collection (cached locally, refreshes page 1 for new additions)
     print("\nLoading collection...")
     collection = load_collection(token, username)
+
+    # Push any print records that failed to reach Discogs last time
+    sync_pending_prints(token, username, collection)
 
     batch = 0
     current_date = datetime.now().strftime('%Y-%m-%d')
@@ -1195,11 +1434,12 @@ def main():
             print("  Enter / 'none' — skip printing")
 
             selection = input("\n> ").strip().lower()
+            printed = []
 
             if not selection or selection == 'none':
                 print("Printing skipped. Labels saved in:", labels_dir)
             elif selection == 'all':
-                print_labels(label_files)
+                printed = print_labels(label_files)
             else:
                 try:
                     indices = [int(x) for x in selection.split()]
@@ -1207,11 +1447,18 @@ def main():
                     if to_print:
                         for _, caption, _ in to_print:
                             print(f"  Selected: {caption}")
-                        print_labels(to_print)
+                        printed = print_labels(to_print)
                     else:
                         print("No valid indices. Skipping printing.")
                 except ValueError:
                     print("Invalid input. Skipping printing.")
+
+            if printed:
+                log_and_sync_printed(
+                    [selected_records[idx] for idx, _, _ in printed],
+                    [path for _, _, path in printed],
+                    token, username, collection,
+                )
 
             batch += 1
 

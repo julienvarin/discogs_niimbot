@@ -9,6 +9,8 @@ labels/
 # Runtime data
 .collection_cache.json
 .printer_state.json
+print_log.jsonl
+print_log.jsonl.tmp
 
 # OS
 .DS_Store
