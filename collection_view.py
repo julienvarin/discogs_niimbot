@@ -31,8 +31,8 @@ STATUSES = [
     ("missing_both",  "Missing both",        "No Notes and no Collection Style"),
     ("missing_style", "Missing style",       "Has Notes; Discogs lists several styles, so pick one"),
     ("missing_notes", "Missing notes",       "Has a Collection Style but no Notes"),
-    ("easy",          "One-click style",     "Has Notes; the only Discogs style can be filled in"),
-    ("ready",         "Ready to print",      "All fields filled in, no label yet"),
+    ("easy",          "1 click",             "Has Notes; the only Discogs style can be filled in"),
+    ("ready",         "Ready",               "All fields filled in, no label yet"),
     ("printed",       "Printed",             "A label has been printed"),
 ]
 STATUS_KEYS = [s[0] for s in STATUSES]
@@ -171,7 +171,7 @@ def status_line(rec, ctx):
     """One-line, ANSI-coloured status for the terminal."""
     colours = {
         "missing_both": "31", "missing_style": "33", "missing_notes": "33",
-        "easy": "36", "ready": "32", "printed": "34",
+        "easy": "36", "ready": "32", "printed": "90",
     }
     status, d = record_status(rec, ctx)
     text = STATUS_LABELS[status]

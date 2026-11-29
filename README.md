@@ -54,13 +54,13 @@ Press `Ctrl+G` at the prompt, or start with `python3 print_labels_api.py --view`
 | Missing both | No Notes and no Collection Style |
 | Missing style | Has Notes, and Discogs lists several styles (or they aren't known yet), so you need to pick |
 | Missing notes | Has a Collection Style but no Notes |
-| One-click style | Has Notes, and the release has exactly one Discogs style, so it can be filled in for you |
-| Ready to print | Everything filled in, no label yet |
-| Printed | A label has been printed (print log or the Discogs printed field/marker) |
+| 1 click | Has Notes, and the release has exactly one Discogs style, so it can be filled in for you |
+| Ready | Everything filled in, no label yet |
+| Printed | A label has been printed (print log or the Discogs printed field/marker); shown greyed out |
 
-The top shows how much of the collection is tagged, with counts and percentages per status. Click a status to filter by it. You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
+The top shows how much of the collection is tagged; hover the bar for each status's count and percentage. Click a status to filter by it. You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
 
-Click a record to edit its Notes and Collection Style. Changes are saved to Discogs straight away, and *Save & next* moves to the next record in the current view. *Queue for printing* adds the record to the terminal's selection: press Enter on an empty line there to print. *Fill one-click styles* writes the single Discogs style into every "One-click style" record, about one per second, and you can stop it at any time.
+Click a record to edit its Notes and Collection Style. Changes are saved to Discogs straight away, and *Save & next* moves to the next record in the current view. *Queue for printing* adds the record to the terminal's selection: press Enter on an empty line there to print. *Fill 1 click* writes the single Discogs style into every "1 click" record, about one per second, and you can stop it at any time.
 
 *Fetch details* calls `/releases/{id}` for records that aren't cached yet, about one per second (Discogs allows 60 a minute), and stores country, styles and barcodes in `.release_cache.json`. You only need it for barcode scanning, or if your cache has no styles. Records you print get cached anyway.
 

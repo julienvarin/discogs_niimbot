@@ -8,24 +8,24 @@
 :root {
   --bg: #f6f5f2; --surface: #ffffff; --surface-2: #efede8; --text: #1d1d1f; --muted: #6b6b70;
   --border: #dedbd4; --accent: #2a5bd7; --focus: #2a5bd7;
-  --s-missing_both: #d2453b; --s-missing_style: #e07b30; --s-missing_notes: #c99a12;
-  --s-easy: #2f8fd8; --s-ready: #3a9d55; --s-printed: #2c6e64;
+  --s-missing_both: oklch(0.63 0.16 25); --s-missing_style: oklch(0.63 0.16 50); --s-missing_notes: oklch(0.63 0.16 75);
+  --s-easy: oklch(0.63 0.16 110); --s-ready: oklch(0.63 0.16 145); --s-printed: oklch(0.70 0 0);
   --shadow: 0 1px 2px rgba(0,0,0,.06), 0 2px 8px rgba(0,0,0,.04);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #141416; --surface: #1e1e21; --surface-2: #28282c; --text: #ececef; --muted: #9a9aa2;
     --border: #333338; --accent: #7aa2ff; --focus: #7aa2ff;
-    --s-missing_both: #f0675d; --s-missing_style: #f39a55; --s-missing_notes: #e6c24a;
-    --s-easy: #5fb0f0; --s-ready: #5fc27a; --s-printed: #4fa99b;
+    --s-missing_both: oklch(0.70 0.14 25); --s-missing_style: oklch(0.70 0.14 50); --s-missing_notes: oklch(0.70 0.14 75);
+    --s-easy: oklch(0.70 0.14 110); --s-ready: oklch(0.70 0.14 145); --s-printed: oklch(0.50 0 0);
     --shadow: none;
   }
 }
 :root[data-theme="dark"] {
   --bg: #141416; --surface: #1e1e21; --surface-2: #28282c; --text: #ececef; --muted: #9a9aa2;
   --border: #333338; --accent: #7aa2ff; --focus: #7aa2ff;
-  --s-missing_both: #f0675d; --s-missing_style: #f39a55; --s-missing_notes: #e6c24a;
-  --s-easy: #5fb0f0; --s-ready: #5fc27a; --s-printed: #4fa99b;
+  --s-missing_both: oklch(0.70 0.14 25); --s-missing_style: oklch(0.70 0.14 50); --s-missing_notes: oklch(0.70 0.14 75);
+    --s-easy: oklch(0.70 0.14 110); --s-ready: oklch(0.70 0.14 145); --s-printed: oklch(0.50 0 0);
   --shadow: none;
 }
 * { box-sizing: border-box; }
@@ -51,6 +51,10 @@ h1 { font-size: 20px; margin: 0 0 2px; font-weight: 650; }
 .progress-head { display: flex; align-items: baseline; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
 .big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--surface-2); margin: 10px 0; gap: 2px; }
+.tip {
+  position: fixed; z-index: 30; pointer-events: none; background: var(--text); color: var(--bg);
+  font-size: 12.5px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; display: none;
+}
 .bar span { display: block; height: 100%; cursor: pointer; min-width: 0; transition: flex-grow .3s; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
@@ -84,6 +88,8 @@ main { max-width: 1500px; margin: 0 auto; padding: 16px 24px 80px; }
   content-visibility: auto; contain-intrinsic-size: 170px 290px; text-align: left; padding: 0;
 }
 .card:hover { border-color: var(--muted); border-top-color: var(--sc); }
+.card.printed .cover { filter: grayscale(1); opacity: .55; }
+.card.printed .meta { opacity: .55; }
 .cover { aspect-ratio: 1; background: var(--surface-2); position: relative; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 28px; font-weight: 700; }
 .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .badge {
@@ -146,10 +152,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
   <div class="sub" id="sub">Loading…</div>
   <div class="progress-head">
     <span class="big" id="pct">–</span>
-    <span class="sub" id="pct-sub"></span>
   </div>
   <div class="bar" id="bar" role="img" aria-label="Tagging progress"></div>
   <div class="legend" id="legend"></div>
+  <div class="tip" id="tip"></div>
 </header>
 <div class="toolbar">
   <div class="toolbar-inner">
@@ -161,10 +167,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
       <option value="artist">Artist</option>
       <option value="year">Year</option>
     </select>
-    <button id="fill-easy" title="Write the only Discogs style into Collection Style for every 'One-click style' record">Fill one-click styles</button>
+    <button id="fill-easy" title="Write the only Discogs style into Collection Style for every '1 click' record">Fill 1 click</button>
     <button id="fetch-details" title="Fetch /releases/{id} for records without cached details (styles, country, barcodes), ~1 per second">Fetch details</button>
     <span class="task" id="task"></span>
-    <span class="queue-pill" id="queue" title="Records selected for the next print batch in the terminal">0 queued</span>
+    <span class="queue-pill" id="queue" title="Records selected for the next print batch in the terminal" hidden>0 queued</span>
     <span class="count" id="count"></span>
   </div>
 </div>
@@ -236,22 +242,22 @@ function renderSummary() {
   const sm = S.summary;
   $("sub").textContent = `${S.username} · ${sm.total} records`;
   $("pct").textContent = `${sm.tagged_pct}% tagged`;
-  $("pct-sub").textContent = `${sm.tagged} of ${sm.total} ready to print or printed`;
   $("bar").innerHTML = S.statuses.filter(s => sm.counts[s.key]).map(s =>
-    `<span style="flex-grow:${sm.counts[s.key]};background:var(--s-${s.key})" data-s="${s.key}" title="${esc(s.label)}: ${sm.counts[s.key]}"></span>`
+    `<span style="flex-grow:${sm.counts[s.key]};background:var(--s-${s.key})" data-s="${s.key}"
+      data-tip="${esc(s.label)} · ${sm.counts[s.key]} · ${Math.round(100 * sm.counts[s.key] / sm.total)}%"></span>`
   ).join("");
   $("legend").innerHTML = S.statuses.map(s => {
     const n = sm.counts[s.key];
-    const pct = sm.total ? Math.round(100 * n / sm.total) : 0;
     return `<span class="chip" role="button" tabindex="0" aria-pressed="${activeStatuses.has(s.key)}" data-s="${s.key}" title="${esc(s.help)}">
-      <span class="dot" style="background:var(--s-${s.key})"></span>${esc(s.label)} <span class="n">${n} · ${pct}%</span></span>`;
+      <span class="dot" style="background:var(--s-${s.key})"></span>${esc(s.label)} <span class="n">${n}</span></span>`;
   }).join("");
   if (!bulk) {  // while a bulk fill runs, the button is its Stop button
     const easy = sm.counts.easy;
-    $("fill-easy").textContent = `Fill one-click styles (${easy})`;
+    $("fill-easy").textContent = `Fill 1 click (${easy})`;
     $("fill-easy").disabled = !easy || !S.has_style_field;
   }
   $("queue").textContent = `${S.queue_size} queued`;
+  $("queue").hidden = !S.queue_size;
 }
 
 function fillGenres() {
@@ -309,7 +315,7 @@ function cardHTML(r) {
   const initials = esc((r.artist || "?").replace(/^the\s+/i, "").slice(0, 2).toUpperCase());
   const cover = r.thumb ? `<img src="${esc(r.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : initials;
   const sub = [r.label, r.catnos[0], r.year].filter(Boolean).map(esc).join(" · ");
-  return `<button class="card" data-k="${esc(r.key)}" style="--sc:var(--s-${r.status})">
+  return `<button class="card${r.status === "printed" ? " printed" : ""}" data-k="${esc(r.key)}" style="--sc:var(--s-${r.status})">
     <div class="cover">${cover}<span class="badge">${esc(label(r.status))}</span>${r.queued ? '<span class="qbadge">queued</span>' : ""}</div>
     <div class="meta"><div class="t" title="${esc(r.title)}">${esc(r.title)}</div>
     <div class="a">${esc(r.artist)}</div><div class="l">${sub}</div></div></button>`;
@@ -494,7 +500,8 @@ function renderTasks() {
     btn.disabled = false;
   } else {
     const n = S.missing_details;
-    btn.textContent = n ? `Fetch details (${n}, ~${Math.max(1, Math.ceil(n * 1.1 / 60))} min)` : "Details up to date";
+    btn.textContent = n ? "Fetch details" : "Details up to date";
+    btn.title = n ? `${n} records without cached details, ~${Math.max(1, Math.ceil(n * 1.1 / 60))} min at 1 per second` : "";
     btn.disabled = !n;
   }
 }
@@ -512,7 +519,7 @@ async function poll() {
   try {
     const v = await api("/api/version");
     const wasRunning = S && S.details && S.details.running;
-    if (S) { S.details = v.details; S.queue_size = v.queue_size; renderTasks(); $("queue").textContent = `${v.queue_size} queued`; }
+    if (S) { S.details = v.details; S.queue_size = v.queue_size; renderTasks(); $("queue").textContent = `${v.queue_size} queued`; $("queue").hidden = !v.queue_size; }
     if (!S || (v.version !== S.version && !bulk)) await load();
     else if (wasRunning && !v.details.running) await load();
   } catch (e) {
@@ -537,6 +544,14 @@ function toggleStatus(k) {
 }
 $("legend").addEventListener("click", e => { const c = e.target.closest(".chip"); if (c) toggleStatus(c.dataset.s); });
 $("legend").addEventListener("keydown", e => { const c = e.target.closest(".chip"); if (c && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleStatus(c.dataset.s); } });
+$("bar").addEventListener("mousemove", e => {
+  const t = e.target.dataset.tip, tip = $("tip");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t; tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = (e.clientY + 16) + "px";
+});
+$("bar").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
 $("bar").addEventListener("click", e => { const s = e.target.dataset.s; if (s) { activeStatuses = new Set([s]); renderSummary(); applyFilters(false); } });
 document.addEventListener("keydown", e => {
   const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
