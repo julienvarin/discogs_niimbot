@@ -15,6 +15,7 @@ collection_view.py       — Tagging status per record + local web server for th
 collection_view.html     — The grid page (template; token injected at serve time)
 tests/                   — unittest suite (mocks requests; no token/printer needed)
 docs/demo_collection_view.py — Serves the grid with a fake collection (for screenshots)
+macos/                   — build_app.sh (makes "Discogs Labels.app"), launcher.sh (bundle executable), make_icon.py → icon.png
 nimmy/                   — BLE printer library (local copy, modified from NiimPrintX)
 labels/                  — Generated label sessions (gitignored)
 .collection_cache.json   — Runtime collection cache (gitignored)
@@ -69,6 +70,13 @@ Each record: `release_id`, `instance_id`, `folder_id`, `artist`, `title`, `label
 - Opened with `Ctrl+G` or `--view`; dies with the script
 - `collection_view.py` must not import `print_labels_api` (the script runs as `__main__`, a second import would duplicate its globals)
 
+### App mode (`--app`, used by the macOS app)
+- `run_app()`: no terminal prompt. Starts the server first (page shows "Loading…" while `backend.loading`), writes `~/.discogs_niimbot_app` (`pid url`, used for single-instance + the launcher), opens the page (`open_app_window`: Chrome `--app=` window if installed, `DISCOGS_APP_BROWSER=default` to skip), loads the collection, then the **main thread runs print jobs** from `ViewBackend.jobs` (Bluetooth stays off the HTTP threads) until `/api/quit` or SIGTERM
+- Page printing: `POST /api/print {action: prepare|print|reset, indices}` → `ViewBackend._prepare()` (build_label_data + generate_label into `labels/labels-DATE/`) and `_print_labels()` (`_print_all(..., on_progress)`, then `log_and_sync_printed`, printed records leave the queue). State via `print_state()` in `/api/state` and `/api/version` (polled every 0.8s while busy); previews at `GET /labels/<file>` (only files of the current job)
+- `POST /api/scan {code}` → `find_records_by_code`; the page sends keys typed outside a field to the search box, so a scanner works without focusing it
+- Printing from the page is refused unless `backend.app_mode` (in terminal mode the terminal prints)
+- `macos/launcher.sh`: reopens the running instance's URL, asks for the token via osascript on first run, starts `venv/bin/python3 print_labels_api.py --app` with nohup (log: `~/Library/Logs/DiscogsLabels.log`) and shows a dialog if it dies during startup. Info.plist has `NSBluetoothAlwaysUsageDescription`
+
 ### Print tracking
 - `print_labels()` returns only the label tuples that actually printed; `log_and_sync_printed()` appends them to `print_log.jsonl` and marks each on Discogs
 - Target: a custom field whose name contains printed/labeled/tagged (`find_printed_field_id`); fallback is a trailing `[Label printed DATE]` line in Notes, removed by `strip_print_marker()` before rendering
@@ -87,6 +95,12 @@ source venv/bin/activate
 
 # Main workflow (--view opens the collection grid, --scan-action select, --full-refresh)
 python3 print_labels_api.py
+
+# App mode: no terminal prompt, print from the page (what the macOS app runs)
+python3 print_labels_api.py --app
+
+# Build the macOS app (Dock icon)
+./macos/build_app.sh
 
 # Tests (mocked requests)
 python3 -m unittest discover -s tests -v
