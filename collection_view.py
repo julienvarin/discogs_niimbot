@@ -45,6 +45,7 @@ class StatusContext:
     style_fid: Optional[int] = None
     printed_date: Callable[[dict], Optional[str]] = lambda r: None
     release_cache: dict = field(default_factory=dict)
+    tag_fid: Optional[int] = None       # status dropdown (Tagged / To list / Listed / Sold)
 
 
 _MARKER_RE = re.compile(r'\s*\[Label printed[^\]]*\]\s*$', re.IGNORECASE)
@@ -148,6 +149,8 @@ def build_row(rec, ctx, queued_keys=()):
         "genres": d["genres"] or [],
         "styles_known": d["styles_known"],
         "suggestion": d["suggestion"],
+        "tag": str((rec.get("collection_fields") or {}).get(str(ctx.tag_fid), "") or "").strip()
+               if ctx.tag_fid is not None else "",
         "queued": (rec.get("release_id"), rec.get("instance_id")) in set(queued_keys),
     }
 
@@ -198,6 +201,8 @@ class CollectionViewServer:
       genre_pool()        -> list of existing Collection Style values
       set_notes(rec, body)  -> (ok, error)   keeps the printed marker
       set_style(rec, value) -> (ok, error)
+      tag_field()         -> {"name", "options", "kinds"} | None   (optional)
+      set_tag(rec, value) -> (ok, error)      status dropdown, e.g. Tag
       fetch_details(rid)  -> dict | None     GET /releases/{id} into the cache
       save_details()      persist the release cache
       version()           -> int             bumps on any data change
@@ -269,6 +274,7 @@ class CollectionViewServer:
             "genre_pool": self.backend.genre_pool(),
             "has_notes_field": ctx.notes_fid is not None,
             "has_style_field": ctx.style_fid is not None,
+            "tag_field": self.backend.tag_field() if hasattr(self.backend, "tag_field") else None,
             "queue_size": len(self.backend.queue),
             "details": dict(self.details),
             "missing_details": len(self._needs_details(ctx)),
@@ -409,6 +415,13 @@ class _Handler(BaseHTTPRequestHandler):
                 ok, err = v.backend.set_style(rec, value)
             else:
                 return self._json(400, {"ok": False, "error": "unknown field"})
+            return self._json(200 if ok else 502, {"ok": ok, "error": err, "row": v.row(rec)})
+
+        if u.path == "/api/tag":
+            value = str(body.get("value") or "").strip()
+            if not value:
+                return self._json(400, {"ok": False, "error": "Discogs can't clear a field; pick a value."})
+            ok, err = v.backend.set_tag(rec, value)
             return self._json(200 if ok else 502, {"ok": ok, "error": err, "row": v.row(rec)})
 
         if u.path == "/api/queue":

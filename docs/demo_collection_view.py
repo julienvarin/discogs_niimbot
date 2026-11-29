@@ -17,7 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import print_labels_api as pla  # noqa: E402
 import collection_view as cv  # noqa: E402
 
-NOTES, STYLE = 3, 4
+NOTES, STYLE, TAG = 3, 4, 5
+TAG_OPTIONS = ["Tagged", "To list", "Listed", "Sold"]
 ARTISTS = ["Aphex Twin", "Boards of Canada", "Basic Channel", "Alice Coltrane", "Pharoah Sanders", "Burial",
            "Sun Ra", "Moodymann", "Theo Parrish", "Kraftwerk", "Can", "Neu!", "Drexciya", "Autechre",
            "Lee Perry", "King Tubby", "Fela Kuti", "Tony Allen", "Laurel Halo", "Actress"]
@@ -41,6 +42,8 @@ def fake_collection(n=64, seed=7):
             cf[str(STYLE)] = styles[0]
         if kind > 0.85:
             cf[str(NOTES)] += "\n[Label printed 2026-11-02]"
+        if kind > 0.55 and rnd.random() < 0.6:
+            cf[str(TAG)] = rnd.choice(TAG_OPTIONS)
         out.append({
             "release_id": 1000 + i, "instance_id": 5000 + i, "folder_id": 1,
             "artist": rnd.choice(ARTISTS), "title": f"Record {i + 1}", "label": label,
@@ -58,7 +61,8 @@ def start(port=0):
     pla.RELEASE_CACHE_PATH = os.path.join(tmp, "release.json")
     pla.PRINT_LOG_PATH = os.path.join(tmp, "log.jsonl")
     pla._field_cache = {NOTES: {"name": "Notes", "type": "textarea", "options": []},
-                        STYLE: {"name": "Collection Genre", "type": "textarea", "options": []}}
+                        STYLE: {"name": "Collection Genre", "type": "textarea", "options": []},
+                        TAG: {"name": "Tag", "type": "dropdown", "options": TAG_OPTIONS}}
     post = mock.patch.object(pla.requests, "post", return_value=mock.Mock(status_code=204, text=""))
     post.start()
 

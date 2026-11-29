@@ -10,6 +10,8 @@
   --border: #dedbd4; --accent: #2a5bd7; --focus: #2a5bd7;
   --s-missing_both: oklch(0.63 0.16 25); --s-missing_style: oklch(0.63 0.16 50); --s-missing_notes: oklch(0.63 0.16 75);
   --s-easy: oklch(0.63 0.16 110); --s-ready: oklch(0.63 0.16 145); --s-printed: oklch(0.70 0 0);
+  --t-tagged: oklch(0.55 0.15 255); --t-to_list: oklch(0.58 0.12 200); --t-for_sale: oklch(0.55 0.17 300);
+  --t-sold: oklch(0.56 0.18 355); --t-other: oklch(0.60 0 0); --chip-on-text: #fff;
   --shadow: 0 1px 2px rgba(0,0,0,.06), 0 2px 8px rgba(0,0,0,.04);
 }
 @media (prefers-color-scheme: dark) {
@@ -18,6 +20,8 @@
     --border: #333338; --accent: #7aa2ff; --focus: #7aa2ff;
     --s-missing_both: oklch(0.70 0.14 25); --s-missing_style: oklch(0.70 0.14 50); --s-missing_notes: oklch(0.70 0.14 75);
     --s-easy: oklch(0.70 0.14 110); --s-ready: oklch(0.70 0.14 145); --s-printed: oklch(0.50 0 0);
+    --t-tagged: oklch(0.72 0.12 255); --t-to_list: oklch(0.75 0.10 200); --t-for_sale: oklch(0.72 0.14 300);
+    --t-sold: oklch(0.72 0.15 355); --t-other: oklch(0.60 0 0); --chip-on-text: #111;
     --shadow: none;
   }
 }
@@ -26,6 +30,8 @@
   --border: #333338; --accent: #7aa2ff; --focus: #7aa2ff;
   --s-missing_both: oklch(0.70 0.14 25); --s-missing_style: oklch(0.70 0.14 50); --s-missing_notes: oklch(0.70 0.14 75);
     --s-easy: oklch(0.70 0.14 110); --s-ready: oklch(0.70 0.14 145); --s-printed: oklch(0.50 0 0);
+  --t-tagged: oklch(0.72 0.12 255); --t-to_list: oklch(0.75 0.10 200); --t-for_sale: oklch(0.72 0.14 300);
+  --t-sold: oklch(0.72 0.15 355); --t-other: oklch(0.60 0 0); --chip-on-text: #111;
   --shadow: none;
 }
 * { box-sizing: border-box; }
@@ -85,11 +91,28 @@ main { max-width: 1500px; margin: 0 auto; padding: 16px 24px 80px; }
 .card {
   background: var(--surface); border-radius: 10px; overflow: hidden; box-shadow: var(--shadow); cursor: pointer;
   border: 1px solid var(--border); border-top: 5px solid var(--sc); display: flex; flex-direction: column;
-  content-visibility: auto; contain-intrinsic-size: 170px 290px; text-align: left; padding: 0;
+  content-visibility: auto; contain-intrinsic-size: 170px 340px; text-align: left; padding: 0;
 }
 .card:hover { border-color: var(--muted); border-top-color: var(--sc); }
+.card-main {
+  display: flex; flex-direction: column; text-align: left; padding: 0; border: 0; border-radius: 0;
+  background: transparent; width: 100%; flex: 1;
+}
+/* Status-dropdown buttons (Tagged / To list / Listed / Sold): the active one is filled */
+.chips { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 0 8px 8px; }
+.chip {
+  min-width: 0; padding: 4px 2px; border-radius: 6px; font-size: 11.5px; line-height: 1.2;
+  border: 1px solid var(--border); color: var(--muted); background: transparent;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.chip:hover:not(:disabled) { border-color: var(--tc); color: var(--text); }
+.chip[aria-pressed="true"] { background: var(--tc); border-color: var(--tc); color: var(--chip-on-text); font-weight: 600; cursor: default; }
+.chip.busy { opacity: .5; }
+.chips.big { padding: 0; gap: 6px; margin-top: 8px; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); }
+.chips.big .chip { font-size: 13px; padding: 7px 6px; }
 .card.printed .cover { filter: grayscale(1); opacity: .55; }
 .card.printed .meta { opacity: .55; }
+.card.printed .chips { opacity: 1; }
 .cover { aspect-ratio: 1; background: var(--surface-2); position: relative; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 28px; font-weight: 700; }
 .cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .badge {
@@ -161,6 +184,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
   <div class="toolbar-inner">
     <input type="search" id="q" placeholder="Search…" aria-label="Search" autocomplete="off">
     <select id="genre" aria-label="Genre filter"><option value="">All genres</option></select>
+    <select id="tagf" aria-label="Tag filter" hidden></select>
     <select id="sort" aria-label="Sort">
       <option value="added">Recently added</option>
       <option value="status">Status (worst first)</option>
@@ -202,6 +226,53 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const statusOrder = () => S.statuses.map(s => s.key);
 const label = (k) => (S.statuses.find(s => s.key === k) || {}).label || k;
+// Status dropdown (e.g. "Tag": Tagged / To list / Listed / Sold)
+const tagKind = (v) => (S.tag_field && S.tag_field.kinds[v]) || "other";
+function chipsHTML(r, big) {
+  const tf = S.tag_field;
+  if (!tf) return "";
+  return `<div class="chips${big ? " big" : ""}" role="group" aria-label="${esc(tf.name)}">` + tf.options.map(o => {
+    const on = r.tag === o;
+    return `<button class="chip" data-tag="${esc(o)}" data-k="${esc(r.key)}" style="--tc:var(--t-${tagKind(o)})"
+      aria-pressed="${on}" title="${esc(tf.name)}: ${esc(o)}${on ? " (current)" : ""}">${esc(o)}</button>`;
+  }).join("") + `</div>`;
+}
+function fillTagFilter() {
+  const sel = $("tagf"), tf = S.tag_field;
+  sel.hidden = !tf;
+  if (!tf) return;
+  const cur = sel.value;
+  const n = (v) => rows.filter(r => r.tag === v).length;
+  const other = rows.filter(r => r.tag && !tf.options.includes(r.tag)).length;
+  sel.innerHTML = `<option value="">All ${esc(tf.name.toLowerCase())}s</option>` +
+    tf.options.map(o => `<option value="t:${esc(o)}">${esc(o)} (${n(o)})</option>`).join("") +
+    `<option value="none">No ${esc(tf.name.toLowerCase())} (${n("")})</option>` +
+    (other ? `<option value="old">Old values (${other})</option>` : "");
+  sel.value = cur;
+  if (sel.value !== cur) sel.value = "";
+}
+function tagMatches(r) {
+  const v = $("tagf").value;
+  if (!v) return true;
+  if (v === "none") return !r.tag;
+  if (v === "old") return r.tag && !S.tag_field.options.includes(r.tag);
+  return r.tag === v.slice(2);
+}
+async function setTag(key, value, btn) {
+  const r = byKey.get(key);
+  if (!r || r.tag === value) return;
+  btn?.closest(".chips")?.querySelectorAll(".chip").forEach(c => c.classList.add("busy"));
+  let res;
+  try { res = await api("/api/tag", { key, value }); }
+  catch (e) { res = { ok: false, error: "Could not reach the terminal session." }; }
+  if (res.row) { replaceRow(res.row); fillTagFilter(); }
+  if (openKey === key && res.row) {
+    if (!dirty) renderDrawer(res.row);
+    else $("drawer").querySelectorAll(".chip").forEach(c => c.setAttribute("aria-pressed", String(c.dataset.tag === res.row.tag)));
+  }
+  const note = res.ok ? `${S.tag_field.name} → ${value}` : (res.error || "Save failed");
+  if (openKey === key) msg(note, res.ok ? "ok" : "err"); else $("task").textContent = note;
+}
 
 async function api(path, body) {
   const opt = { headers: { "X-View-Token": TOKEN } };
@@ -226,6 +297,7 @@ async function load() {
   byKey = new Map(rows.map(r => [r.key, r]));
   renderSummary();
   fillGenres();
+  fillTagFilter();
   applyFilters(true);
   renderTasks();
   if (openKey && !dirty && byKey.has(openKey)) renderDrawer(byKey.get(openKey));
@@ -291,7 +363,7 @@ function applyFilters(keepScroll) {
     (!activeStatuses.size || activeStatuses.has(r.status)) &&
     (!gv || (gv.startsWith("g:") ? r.genres.includes(gv.slice(2)) :
              r.style.split(",").map(x => x.trim()).includes(gv.slice(2)))) &&
-    matchesQuery(r, words));
+    tagMatches(r) && matchesQuery(r, words));
   const sort = $("sort").value;
   const idx = new Map(rows.map((r, i) => [r.key, i]));
   const cmp = {
@@ -313,10 +385,11 @@ function cardHTML(r) {
   const initials = esc((r.artist || "?").replace(/^the\s+/i, "").slice(0, 2).toUpperCase());
   const cover = r.thumb ? `<img src="${esc(r.thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : initials;
   const sub = [r.label, r.catnos[0], r.year].filter(Boolean).map(esc).join(" · ");
-  return `<button class="card${r.status === "printed" ? " printed" : ""}" data-k="${esc(r.key)}" style="--sc:var(--s-${r.status})">
+  return `<div class="card${r.status === "printed" ? " printed" : ""}" data-k="${esc(r.key)}" style="--sc:var(--s-${r.status})">
+    <button class="card-main" data-open="${esc(r.key)}">
     <div class="cover">${cover}<span class="badge">${esc(label(r.status))}</span>${r.queued ? '<span class="qbadge">queued</span>' : ""}</div>
     <div class="meta"><div class="t" title="${esc(r.title)}">${esc(r.title)}</div>
-    <div class="a">${esc(r.artist)}</div><div class="l">${sub}</div></div></button>`;
+    <div class="a">${esc(r.artist)}</div><div class="l">${sub}</div></div></button>${chipsHTML(r, false)}</div>`;
 }
 
 function renderMore(n = PAGE) {
@@ -374,9 +447,11 @@ function renderDrawer(r) {
         <h2 id="d-title">${esc(r.title)}</h2>
         <div>${esc(r.artist)}</div>
         <div class="muted">${[r.label, r.catnos.join(", "), r.year, r.country].filter(Boolean).map(esc).join(" · ")}</div>
-        <span class="status-pill" style="--sc:var(--s-${r.status})">${esc(label(r.status))}${r.printed ? " " + esc(r.printed) : ""}</span>
+        <span class="status-pill" style="--sc:var(--s-${r.status})">${esc(label(r.status))}${r.printed && r.printed !== "yes" ? " " + esc(r.printed) : ""}</span>
       </div>
     </div>
+    ${S.tag_field ? `<label class="f">${esc(S.tag_field.name)}</label>${chipsHTML(r, true)}
+      <div class="hint">${r.tag && !S.tag_field.options.includes(r.tag) ? `Currently “${esc(r.tag)}” (no longer an option on Discogs). ` : ""}Saved to Discogs on click. Discogs can't clear a field, so pick another state instead.</div>` : ""}
     ${S.has_notes_field ? `<label class="f" for="d-notes">Notes</label>
       <textarea id="d-notes" placeholder="e.g. A1 B2 favourite tracks…">${esc(r.notes)}</textarea>
       <div class="hint">Saved to Discogs as typed. The “[Label printed …]” marker, if any, is kept.</div>` : ""}
@@ -534,7 +609,17 @@ $("sort").addEventListener("change", () => applyFilters(false));
 $("fill-easy").onclick = fillEasy;
 $("fetch-details").onclick = toggleDetails;
 $("drawer-bg").onclick = closeDrawer;
-$("grid").addEventListener("click", e => { const c = e.target.closest(".card"); if (c) openDrawer(c.dataset.k); });
+$("grid").addEventListener("click", e => {
+  const chip = e.target.closest(".chip");
+  if (chip) { setTag(chip.dataset.k, chip.dataset.tag, chip); return; }
+  const c = e.target.closest(".card-main");
+  if (c) openDrawer(c.dataset.open);
+});
+$("drawer").addEventListener("click", e => {
+  const chip = e.target.closest(".chip");
+  if (chip) setTag(chip.dataset.k, chip.dataset.tag, chip);
+});
+$("tagf").addEventListener("change", () => applyFilters(false));
 function toggleStatus(k) {
   activeStatuses.has(k) ? activeStatuses.delete(k) : activeStatuses.add(k);
   renderSummary();

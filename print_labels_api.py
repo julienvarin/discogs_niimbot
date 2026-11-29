@@ -524,8 +524,15 @@ def printed_dates_by_release(entries=None):
 
 
 def record_printed_date(record, fields):
-    """Print date known for a record: dedicated field, notes marker, or None."""
+    """Print date known for a record: dedicated field, notes marker, or None.
+
+    A status dropdown with a 'Tagged' option (Tagged / To list / Listed /
+    Sold) counts as printed from 'Tagged' on; that gives "yes", not a date.
+    """
     cached = record.get("collection_fields") or {}
+    tfid, _ = tag_printed_option(fields) if fields else (None, None)
+    if tfid is not None and sale_status_kind(cached.get(str(tfid))) in TAG_PRINTED_KINDS:
+        return "yes"
     pfid = find_printed_field_id(fields) if fields else None
     if pfid is not None:
         v = (cached.get(str(pfid)) or "").strip()
@@ -544,6 +551,24 @@ def mark_printed_on_discogs(record, token, username, date_str):
     fields = get_field_definitions(token, username)
     cached = record.setdefault("collection_fields", {})
     args = (token, username, record["folder_id"], record["release_id"], record["instance_id"])
+
+    # Status dropdown (e.g. "Tag": Tagged / To list / Listed / Sold): a printed
+    # label with Notes and Genre filled in moves it to "Tagged". Later states
+    # are never moved back, and incomplete records are left alone (the print
+    # is still in the local log).
+    tfid, tagged = tag_printed_option(fields)
+    if tfid is not None:
+        name = fields[tfid]["name"]
+        current = (cached.get(str(tfid)) or "").strip()
+        if sale_status_kind(current) in TAG_PRINTED_KINDS:
+            return True, f"'{name}' already {current}"
+        missing = record_info_missing(record, fields)
+        if missing:
+            return True, f"'{name}' not set: {' and '.join(missing)} empty"
+        ok = update_field_value(*args, tfid, tagged)
+        if ok:
+            cached[str(tfid)] = tagged
+        return ok, f"'{name}' → {tagged}"
 
     pfid = find_printed_field_id(fields)
     if pfid is not None:
@@ -714,9 +739,11 @@ def sale_status_options(meta):
 
 
 def sale_status_kind(value):
-    """Classify a status value: 'to_list', 'for_sale', 'sold', 'keep', 'other', or None if empty.
+    """Classify a status value: 'tagged', 'to_list', 'for_sale', 'sold', 'keep',
+    'other', or None if empty.
 
-    'for_sale' covers "For sale" and "Listed"; 'to_list' is "To list"/"To sell".
+    'tagged' = label printed with all info filled in; 'for_sale' covers
+    "For sale" and "Listed"; 'to_list' is "To list"/"To sell".
     """
     v = (value or "").strip().lower()
     if not v:
@@ -727,6 +754,8 @@ def sale_status_kind(value):
         return "sold"
     if v.startswith(("to list", "to sell")):
         return "to_list"
+    if v in ("tagged", "printed", "labeled", "labelled"):
+        return "tagged"
     if any(k in v for k in ("sale", "sell", "listed", "yes")):
         return "for_sale"
     return "other"
@@ -756,8 +785,8 @@ def record_sale_status(record, fields):
 def sale_status_tag(status):
     """Short coloured tag for search results, using the real value.
 
-    Only sale states are shown; 'keep' and unrelated values ('other', e.g.
-    "Tagged" in a mixed-purpose field) give ''.
+    Only sale states are shown; 'tagged' (covered by the [printed] tag),
+    'keep' and unrelated values ('other', e.g. old options) give ''.
     """
     colour = {"to_list": "36", "for_sale": "33", "sold": "2;31"}.get((status or {}).get("kind"))
     if not colour:
@@ -781,6 +810,35 @@ def reload_field_definitions(token, username):
     global _field_cache
     _field_cache = None
     return get_field_definitions(token, username)
+
+
+# States of the status dropdown that imply the label has been printed
+TAG_PRINTED_KINDS = ("tagged", "to_list", "for_sale", "sold")
+
+
+def tag_printed_option(fields):
+    """(field_id, option) of the status dropdown's 'Tagged' state, else (None, None)."""
+    fid = find_sale_field_id(fields)
+    meta = (fields or {}).get(fid) if fid is not None else None
+    if not meta or meta.get("type") != "dropdown":
+        return None, None
+    for o in meta.get("options") or []:
+        if sale_status_kind(o) == "tagged":
+            return fid, o
+    return None, None
+
+
+def record_info_missing(record, fields):
+    """Names of the Notes / Genre fields that are still empty for this record."""
+    cached = record.get("collection_fields") or {}
+    missing = []
+    for fid in (find_field_id(fields, "notes"), find_field_id(fields, "genre", "style")):
+        if fid is None:
+            continue
+        value = strip_print_marker(_normalize_newlines(str(cached.get(str(fid)) or ""))).strip()
+        if not value:
+            missing.append(fields[fid]["name"])
+    return missing
 
 
 def set_sale_status(record, token, username, collection, value):
@@ -1162,6 +1220,7 @@ def view_context(token, username):
     return collection_view.StatusContext(
         notes_fid=find_field_id(fields, "notes"),
         style_fid=find_field_id(fields, "genre", "style"),
+        tag_fid=find_sale_field_id(fields),
         printed_date=lambda r: logged.get(r.get("release_id")) or record_printed_date(r, fields),
         release_cache=load_release_cache(),
     )
@@ -1447,7 +1506,27 @@ def _edit_genre(current, pool):
         render()
 
 
-def _pick_option(name, options, current=None):
+# ANSI background colours per status kind (terminal "buttons")
+_CHIP_COLOURS = {"tagged": "44", "to_list": "46", "for_sale": "45", "sold": "41"}
+
+
+def sale_status_chips(options, current, numbered=True):
+    """One line of 'buttons' for a status dropdown: the current option is filled
+    with its colour, the others dimmed, e.g.  [1 Tagged] [2 To list] [3 Listed] [4 Sold]
+    """
+    cur_l = (current or "").strip().lower()
+    out = []
+    for i, o in enumerate(options):
+        text = f" {i + 1} {o} " if numbered else f" {o} "
+        if o.strip().lower() == cur_l:
+            bg = _CHIP_COLOURS.get(sale_status_kind(o), "47")
+            out.append(f"\033[1;97;{bg}m{text}\033[0m")
+        else:
+            out.append(f"\033[2m[{text.strip()}]\033[0m" if not numbered else f"\033[2m{text}\033[0m")
+    return " ".join(out)
+
+
+def _pick_option(name, options, current=None, chips=False):
     """Numbered picker for a dropdown field. Returns the chosen option or None.
 
     Keys: 1-9 pick on the current page · n/p or →/←: next/previous page
@@ -1472,6 +1551,15 @@ def _pick_option(name, options, current=None):
         if lines_drawn:
             sys.stdout.write(f"\r\033[{lines_drawn}A\033[J")
         shown = options[page * PAGE:(page + 1) * PAGE]
+        if chips and pages == 1:
+            out = [f"  \033[1m{name}\033[0m  \033[2m1-{len(shown)}: set · Space: next · Enter: cancel\033[0m"]
+            if cur_l and not in_list:
+                out.append(f"    \033[2mcurrent: {current} (no longer an option on Discogs)\033[0m")
+            out.append("    " + sale_status_chips(options, current))
+            sys.stdout.write("\n".join(out) + "\n  > ")
+            sys.stdout.flush()
+            lines_drawn = len(out)
+            return
         paging = f" · n/p: page {page + 1}/{pages}" if pages > 1 else ""
         out = [f"  \033[1m{name}\033[0m  \033[2m1-{len(shown)}: pick{paging} · Space: next · Enter: cancel\033[0m"]
         if cur_l and not in_list:
@@ -1519,7 +1607,7 @@ def prompt_sale_status(record, token, username, collection):
     current = status["value"] if status else ""
     sys.stdout.write("\r\033[J\n")
     sys.stdout.write(f"  {clean_name(record['artist'])} — {record['title']}\n")
-    choice = _pick_option(meta.get("name", "For sale"), sale_status_options(meta), current)
+    choice = _pick_option(meta.get("name", "For sale"), sale_status_options(meta), current, chips=True)
     caption = f"{record['artist']} - {record['title']}"
     if choice is None:
         return "(sale status unchanged)"
@@ -1605,9 +1693,13 @@ def edit_record_fields(record, token, username, collection, allow_queue=False, n
             menu.append(("genre", genre_fid))
             sys.stdout.write(f"  [{len(menu)}] {_label(genre_fid):<32} : {cur}\n")
         if sale_fid is not None:
-            cur = cached.get(str(sale_fid), "") or "\033[2m(not set)\033[0m"
+            cur = cached.get(str(sale_fid), "")
+            sopts = sale_status_options(fields.get(sale_fid) or {})
+            shown_cur = sale_status_chips(sopts, cur, numbered=False)
+            if cur and cur not in sopts:
+                shown_cur += f"  \033[2m(now: {cur})\033[0m"
             menu.append(("sale", sale_fid))
-            sys.stdout.write(f"  [{len(menu)}] {_label(sale_fid):<32} : {cur}\n")
+            sys.stdout.write(f"  [{len(menu)}] {_label(sale_fid):<32} : {shown_cur}\n")
         for fid in extra_dropdowns[:max(0, 9 - len(menu))]:
             menu.append(("dropdown", fid))
             sys.stdout.write(f"  [{len(menu)}] {_label(fid):<32} : {cached.get(str(fid), '')}\n")
@@ -1630,8 +1722,9 @@ def edit_record_fields(record, token, username, collection, allow_queue=False, n
             return "queue"
         if suggestion and ch in ("s", "S"):
             sys.stdout.write("s\n\n")
-            if (fields.get(genre_fid) or {}).get("type") == "dropdown":
-                sys.stdout.write("  \033[33mThe style field is a dropdown — set it on the Discogs web UI.\033[0m\n")
+            gmeta = fields.get(genre_fid) or {}
+            if gmeta.get("type") == "dropdown" and suggestion not in (gmeta.get("options") or []):
+                sys.stdout.write(f"  \033[33m'{suggestion}' is not an option of the {gmeta.get('name')} dropdown.\033[0m\n")
                 continue
             _save(genre_fid, suggestion)
             continue
@@ -1650,7 +1743,7 @@ def edit_record_fields(record, token, username, collection, allow_queue=False, n
         current = cached.get(str(fid), "")
         if meta.get("type") == "dropdown" or kind == "sale":
             opts = sale_status_options(meta) if kind == "sale" else (meta.get("options") or [])
-            new_value = check = _pick_option(meta.get("name", "?"), opts, current)
+            new_value = check = _pick_option(meta.get("name", "?"), opts, current, chips=(kind == "sale"))
         elif kind == "notes":
             body, marker = split_print_marker(current)
             new_body = _edit_notes(body)
@@ -1689,16 +1782,34 @@ class ViewBackend:
 
     def genre_pool(self):
         fields = get_field_definitions(self.token, self.username)
-        return gather_genre_pool(self.collection, find_field_id(fields, "genre", "style"))
+        fid = find_field_id(fields, "genre", "style")
+        if fid is not None and fields[fid].get("type") == "dropdown":
+            return list(fields[fid].get("options") or [])
+        return gather_genre_pool(self.collection, fid)
 
-    def _field(self, *keywords):
+    def _field(self, *keywords, value=None):
         fields = get_field_definitions(self.token, self.username)
         fid = find_field_id(fields, *keywords)
         if fid is None:
             return None, "field not found in your Discogs collection"
-        if (fields.get(fid) or {}).get("type") == "dropdown":
-            return None, f"'{fields[fid]['name']}' is a dropdown field; set it on Discogs"
+        meta = fields.get(fid) or {}
+        if meta.get("type") == "dropdown" and value not in (meta.get("options") or []):
+            return None, f"'{value}' is not an option of the '{meta['name']}' dropdown on Discogs"
         return fid, None
+
+    def tag_field(self):
+        """{"name", "options"} of the status dropdown, or None."""
+        fields = get_field_definitions(self.token, self.username)
+        fid = find_sale_field_id(fields)
+        if fid is None:
+            return None
+        meta = fields[fid]
+        return {"name": meta.get("name", ""), "options": sale_status_options(meta),
+                "kinds": {o: sale_status_kind(o) for o in sale_status_options(meta)}}
+
+    def set_tag(self, rec, value):
+        ok, msg = set_sale_status(rec, self.token, self.username, self.collection, value)
+        return ok, None if ok else msg
 
     def set_notes(self, rec, body):
         fid, err = self._field("notes")
@@ -1710,7 +1821,7 @@ class ViewBackend:
         return ok, None if ok else "Discogs rejected the write"
 
     def set_style(self, rec, value):
-        fid, err = self._field("genre", "style")
+        fid, err = self._field("genre", "style", value=value)
         if fid is None:
             return False, err
         ok = write_record_field(rec, fid, value, self.token, self.username, self.collection)
@@ -1822,7 +1933,9 @@ def get_release_ids(collection, token, username, queue=None, scan_action="edit")
 
     def _printed_tag(r):
         d = logged_dates.get(r["release_id"]) or record_printed_date(r, fields)
-        return f" \033[2m[printed {d}]\033[0m" if d else ""
+        if not d:
+            return ""
+        return " \033[2m[printed]\033[0m" if d == "yes" else f" \033[2m[printed {d}]\033[0m"
 
     def _write(s):
         sys.stdout.write(s)
