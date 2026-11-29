@@ -47,7 +47,7 @@ Pass `debug_blocks=True` to `generate_label()` to render block outlines for layo
 All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collection Style`, `Style(s)`, `Artist - Title`, `Label(s)`
 
 ### Discogs API
-- Authenticated: uses personal token, handles 429 rate limiting with 60s backoff
+- Authenticated: uses personal token (`$DISCOGS_TOKEN`, else `~/.discogs_token`), handles 429 rate limiting with 60s backoff
 - Collection cache in `.collection_cache.json`, refreshes page 1 on each run
 
 ### Print tracking
@@ -57,8 +57,9 @@ All label-generating code expects: `Year`, `Country`, `Collection Note`, `Collec
 
 ### Sale status
 - Stored in a collection custom field found by `find_sale_field_id` (name contains for sale/sale/sell/sold; price/date-like names excluded; dropdown preferred). The API can't create fields; `SALE_SETUP_HELP` tells the user how
+- Fallback: a dropdown whose options include a "sold" state plus a "for_sale"/"to_list" state (the real collection uses field "Tag": Tagged / To list / Listed / Sold, which also holds labelling states and legacy values like "Done", "Y", "To do")
 - Dropdown: only `meta["options"]` are ever written (Discogs rejects others). Textarea: `SALE_TEXT_VALUES` ("For sale", "Sold", "Keep" — Keep = not for sale, since the API can't clear a field)
-- `record_sale_status(record, fields)` → `{"value", "kind", "field_id", "field_name"}` or None; `kind` ∈ for_sale/sold/keep/other. Pure, reads the cache only — use it for colour-coding/grids
+- `record_sale_status(record, fields)` → `{"value", "kind", "field_id", "field_name"}` or None; `kind` ∈ to_list/for_sale/sold/keep/other ("Listed" → for_sale). Pure, reads the cache only — use it for colour-coding/grids
 - `set_sale_status()` writes via `update_field_value()` and patches the cache; `prompt_sale_status()` is the Ctrl+F flow; `_pick_option()` is the generic dropdown picker also used by `edit_record_fields` for every dropdown field
 - Marketplace listings (`POST /marketplace/listings`) are deliberately not created — that publishes a listing
 
@@ -84,7 +85,7 @@ python3 generate_label_png.py
 - Type text to search by artist/title/label; press `0`–`4` to pick a result
 - Paste a release ID or Discogs URL and press Enter to add directly
 - `Ctrl+E` then `0`–`4` — edit panel (notes, genre, sale status, dropdown fields)
-- `Ctrl+F` then `0`–`4` — set sale status (picker: `1`–`9`, Space = next option)
+- `Ctrl+F` then `0`–`4` — set sale status (picker: `1`–`9`, `n`/`p` or arrows to page, Space = next option)
 - `Ctrl+R` — refresh collection (re-fetches page 1)
 - `Ctrl+U` — clear current input
 - Empty Enter when records are selected → proceed to label generation

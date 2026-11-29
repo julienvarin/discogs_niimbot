@@ -48,11 +48,12 @@ You can flag records as for sale from the search screen, and the flag is saved t
 1. discogs.com → **Collection** → **Settings** (gear icon) → **Custom fields** → add a field
 2. Name it **For sale**, type **Dropdown**, with the options **For sale**, **Sold**, **Keep**
 
-Any field whose name contains "sale", "sell" or "sold" is picked up, except price/date fields like "Sale price". For a dropdown, the app only ever offers its real options, since Discogs rejects other values. A *Textarea* field works too: the app then writes "For sale", "Sold" or "Keep" ("Keep" stands in for "not for sale", because the API can't empty a field).
+Any field whose name contains "sale", "sell" or "sold" is picked up, except price/date fields like "Sale price". If there's none, a dropdown whose options look like sale states is used instead, for example a **Tag** field with *Tagged / To list / Listed / Sold*. For a dropdown, the app only ever offers its real options, since Discogs rejects other values. A *Textarea* field works too: the app then writes "For sale", "Sold" or "Keep" ("Keep" stands in for "not for sale", because the API can't empty a field).
 
 - Search, press `Ctrl+F`, then the result's number, then pick a status (`1`-`9`, or `Space` for the next one).
 - The `Ctrl+E` edit panel lists the sale field too, and every dropdown field (Media/Sleeve Condition, …) now gets the same picker.
-- Search results show `[for sale]` or `[sold]`. "Keep" is not shown, to keep the list quiet.
+- Search results show the sale state with its real value: `[to list]`, `[listed]` / `[for sale]`, `[sold]`. Other values ("Keep", or "Tagged" in a mixed-purpose field) are not shown, to keep the list quiet.
+- Dropdowns with more than 9 options (e.g. a Genre dropdown) page with `n`/`p` or the arrow keys. A value whose option was renamed on Discogs is shown as "no longer an option" and can't be re-picked.
 
 If the field doesn't exist yet, `Ctrl+F` shows these setup steps; once you've created the field, press `Ctrl+F` again and it's picked up without restarting.
 
