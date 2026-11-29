@@ -68,6 +68,7 @@ Each record: `release_id`, `instance_id`, `folder_id`, `artist`, `title`, `label
 - Status scale (worst → best): `missing_both`, `missing_style`, `missing_notes`, `easy`, `ready`, `printed` — `record_status()`; `easy` = has notes, no style, and Discogs has exactly one style (or no styles and one genre). Unknown styles never count as easy
 - `CollectionViewServer` (ThreadingHTTPServer on 127.0.0.1, random port or `DISCOGS_VIEW_PORT`) talks to Discogs only through `ViewBackend` in `print_labels_api.py`. Requests need the random token (`?t=` or `X-View-Token`). API: `GET /api/state`, `GET /api/version` (polled every 4s), `POST /api/edit {key, field: notes|style, value}`, `POST /api/queue {key, queued}`, `POST /api/tag {key, value}`, `POST /api/details {stop?}` (background `/releases/{id}` fetch, 1.1s apart)
 - Opened with `Ctrl+G` or `--view`; dies with the script
+- Page layout: one toolbar, no header. `#grid-toggle` (left of the search box, `gridOn`, kept in localStorage) switches between search-only (nothing shown until you type or scan) and the whole collection; filters/sort/bulk buttons live in `#filters`, shown only with the grid on. `summary`/`statuses` are still in `/api/state` (status sort, Fill 1 click count) but there's no category bar any more
 - `collection_view.py` must not import `print_labels_api` (the script runs as `__main__`, a second import would duplicate its globals)
 
 ### App mode (`--app`, used by the macOS app)

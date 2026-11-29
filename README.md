@@ -67,7 +67,7 @@ The first run after this update re-fetches the whole collection once, so the cac
 
 ### Collection view
 
-Press `Ctrl+G` at the prompt, or start with `python3 print_labels_api.py --view`, to open your whole collection in the browser as a colour-coded grid:
+The app window (or `Ctrl+G` at the prompt, or `python3 print_labels_api.py --view`) opens on a search bar. Type or scan, and the matching records show up as cards. The grid icon left of the search bar switches to the whole collection, colour-coded by status, with the genre/tag filters, sorting, *Fill 1 click* and *Fetch details*. The app remembers which one you had open.
 
 | Status | Meaning |
 |--------|---------|
@@ -78,7 +78,7 @@ Press `Ctrl+G` at the prompt, or start with `python3 print_labels_api.py --view`
 | Ready | Everything filled in, no label yet |
 | Printed | A label has been printed (print log or the Discogs printed field/marker); shown greyed out |
 
-The top shows how much of the collection is tagged. Hover the bar for each status's count and percentage, and click a part of it to filter (click more parts to combine them, *Show all* to reset). You can also search (artist, title, label, catalog number, notes) and filter by Discogs genre or by your own Collection Style.
+Search covers artist, title, label, catalog number and notes. With the whole collection open you can also filter by Discogs genre, your own Collection Style or Tag, and sort by status.
 
 Click a record to edit its Notes and Collection Style. Changes are saved to Discogs straight away, and *Save & next* moves to the next record in the current view. *Queue for printing* adds the record to the terminal's selection: press Enter on an empty line there to print. *Fill 1 click* writes the single Discogs style into every "1 click" record, about one per second, and you can stop it at any time.
 

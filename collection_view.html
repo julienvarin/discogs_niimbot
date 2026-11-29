@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Collection View</title>
+<title>Discogs labels</title>
 <style>
 :root {
   --bg: #f6f5f2; --surface: #ffffff; --surface-2: #efede8; --text: #1d1d1f; --muted: #6b6b70;
@@ -51,27 +51,6 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 a { color: var(--accent); }
 
-header { padding: 20px 24px 8px; max-width: 1500px; margin: 0 auto; }
-h1 { font-size: 20px; margin: 0 0 2px; font-weight: 650; }
-.sub { color: var(--muted); }
-.progress-head { display: flex; align-items: baseline; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
-.progress-head .clear { margin-left: auto; color: var(--muted); }
-.big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.bar {
-  display: flex; height: 34px; border-radius: 8px; overflow: hidden; margin: 10px 0 4px; gap: 2px;
-  border: 1px solid var(--border); background: var(--surface); padding: 2px;
-}
-.tip {
-  position: fixed; z-index: 30; pointer-events: none; background: var(--text); color: var(--bg);
-  font-size: 12.5px; padding: 4px 8px; border-radius: 6px; white-space: nowrap; display: none;
-}
-.bar button {
-  display: block; height: 100%; min-width: 6px; padding: 0; border: 0; border-radius: 6px;
-  transition: flex-grow .3s, opacity .15s;
-}
-.bar button:hover { opacity: .85; }
-.bar.filtering button:not([aria-pressed="true"]) { opacity: .25; }
-
 .toolbar {
   position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--border);
 }
@@ -83,6 +62,12 @@ h1 { font-size: 20px; margin: 0 0 2px; font-weight: 650; }
 }
 .toolbar select { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); max-width: 220px; }
 .toolbar .count { color: var(--muted); font-variant-numeric: tabular-nums; margin-left: auto; }
+.toolbar .count:empty, .task:empty { display: none; }
+.filters { display: contents; }
+.filters[hidden] { display: none; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 34px; padding: 0; flex: none; color: var(--muted); }
+.icon-btn svg { width: 18px; height: 18px; }
+.icon-btn[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--bg); }
 .queue-pill { background: var(--surface-2); border-radius: 999px; padding: 4px 10px; font-variant-numeric: tabular-nums; }
 .task { color: var(--muted); font-size: 13px; }
 
@@ -158,8 +143,6 @@ textarea { min-height: 120px; resize: vertical; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 18px 0 0; font-size: 13px; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.head-row { display: flex; align-items: flex-start; gap: 12px; }
-.head-row > div { flex: 1; min-width: 0; }
 .labels { display: grid; gap: 10px; margin-top: 14px; }
 .lbl { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--bg); cursor: pointer; }
 .lbl img { grid-column: 1 / -1; width: 100%; aspect-ratio: 384 / 230; object-fit: contain; background: #fff; border-radius: 4px; border: 1px solid var(--border); }
@@ -177,7 +160,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .banner.show { display: block; }
 
 @media (max-width: 600px) {
-  header, .toolbar-inner, main { padding-left: 16px; padding-right: 16px; }
+  .toolbar-inner, main { padding-left: 16px; padding-right: 16px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
   .toolbar .count { margin-left: 0; }
 }
@@ -185,21 +168,13 @@ dd { margin: 0; overflow-wrap: anywhere; }
 </head>
 <body>
 <div class="banner" id="banner">Lost connection to the terminal session. Restart <code>print_labels_api.py</code> and press Ctrl+G.</div>
-<header>
-  <div class="head-row">
-    <div><h1>Collection</h1><div class="sub" id="sub">Loading…</div></div>
-    <button id="quit" hidden title="Stop the app">Quit</button>
-  </div>
-  <div class="progress-head">
-    <span class="big" id="pct">–</span>
-    <button class="clear" id="clear-status" hidden>Show all</button>
-  </div>
-  <div class="bar" id="bar" role="group" aria-label="Tagging progress — click a part to filter"></div>
-  <div class="tip" id="tip"></div>
-</header>
 <div class="toolbar">
   <div class="toolbar-inner">
-    <input type="search" id="q" placeholder="Search…" aria-label="Search" autocomplete="off">
+    <button class="icon-btn" id="grid-toggle" aria-pressed="false" aria-label="Whole collection" title="Whole collection">
+      <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><rect x="1" y="1" width="7" height="7" rx="1.5"/><rect x="10" y="1" width="7" height="7" rx="1.5"/><rect x="1" y="10" width="7" height="7" rx="1.5"/><rect x="10" y="10" width="7" height="7" rx="1.5"/></svg>
+    </button>
+    <input type="search" id="q" placeholder="Search or scan" aria-label="Search or scan" autocomplete="off">
+    <span class="filters" id="filters" hidden>
     <select id="genre" aria-label="Genre filter"><option value="">All genres</option></select>
     <select id="tagf" aria-label="Tag filter" hidden></select>
     <select id="sort" aria-label="Sort">
@@ -210,14 +185,16 @@ dd { margin: 0; overflow-wrap: anywhere; }
     </select>
     <button id="fill-easy" title="Write the only Discogs style into Collection Style for every '1 click' record">Fill 1 click</button>
     <button id="fetch-details" title="Fetch /releases/{id} for records without cached details (styles, country, barcodes), ~1 per second">Fetch details</button>
+    </span>
     <span class="task" id="task"></span>
     <button class="primary" id="print-btn" hidden>Print</button>
     <span class="count" id="count"></span>
+    <button id="quit" hidden title="Stop the app">Quit</button>
   </div>
 </div>
 <main>
   <div class="grid" id="grid"></div>
-  <div class="empty" id="empty" hidden>No records match these filters.</div>
+  <div class="empty" id="empty" hidden></div>
   <div id="sentinel"></div>
 </main>
 
@@ -240,7 +217,8 @@ let rows = [];                // S.rows
 let byKey = new Map();
 let filtered = [];
 let shown = 0;
-let activeStatuses = new Set();
+let gridOn = false;           // icon left of the search box: whole collection vs. search results only
+try { gridOn = localStorage.getItem("gridOn") === "1"; } catch (e) {}
 let openKey = null;
 let dirty = false;            // drawer has unsaved edits
 let bulk = null;              // running bulk fill {stop}
@@ -340,15 +318,6 @@ function recount() {
 
 function renderSummary() {
   const sm = S.summary;
-  $("sub").textContent = `${S.username} · ${sm.total} records`;
-  $("pct").textContent = `${sm.tagged_pct}% tagged`;
-  $("bar").innerHTML = S.statuses.filter(s => sm.counts[s.key]).map(s => {
-    const tip = `${s.label} · ${sm.counts[s.key]} · ${Math.round(100 * sm.counts[s.key] / sm.total)}%`;
-    return `<button style="flex-grow:${sm.counts[s.key]};background:var(--s-${s.key})" data-s="${s.key}"
-      data-tip="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${activeStatuses.has(s.key)}"></button>`;
-  }).join("");
-  $("bar").classList.toggle("filtering", activeStatuses.size > 0);
-  $("clear-status").hidden = !activeStatuses.size && !scanKeys;
   if (!bulk) {  // while a bulk fill runs, the button is its Stop button
     const easy = sm.counts.easy;
     $("fill-easy").textContent = `Fill 1 click (${easy})`;
@@ -356,7 +325,11 @@ function renderSummary() {
   }
   renderPrintButton();
   $("quit").hidden = !S.app_mode;
-  if (S.loading) $("sub").textContent = "Loading your collection from Discogs…";
+}
+
+function renderGridToggle() {
+  $("grid-toggle").setAttribute("aria-pressed", String(gridOn));
+  $("filters").hidden = !gridOn;
 }
 
 function renderPrintButton() {
@@ -394,11 +367,13 @@ function applyFilters(keepScroll) {
   const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean);
   const gv = $("genre").value;
   const order = statusOrder();
-  filtered = scanKeys ? rows.filter(r => scanKeys.has(r.key)) : rows.filter(r =>
-    (!activeStatuses.size || activeStatuses.has(r.status)) &&
-    (!gv || (gv.startsWith("g:") ? r.genres.includes(gv.slice(2)) :
-             r.style.split(",").map(x => x.trim()).includes(gv.slice(2)))) &&
-    tagMatches(r) && matchesQuery(r, words));
+  // Grid off: only what you search or scan. Grid on: the whole collection, with filters
+  filtered = scanKeys ? rows.filter(r => scanKeys.has(r.key))
+    : !gridOn && !words.length ? []
+    : rows.filter(r => (!gridOn || (
+        (!gv || (gv.startsWith("g:") ? r.genres.includes(gv.slice(2)) :
+                 r.style.split(",").map(x => x.trim()).includes(gv.slice(2)))) && tagMatches(r)))
+      && matchesQuery(r, words));
   const sort = $("sort").value;
   const idx = new Map(rows.map((r, i) => [r.key, i]));
   const cmp = {
@@ -408,9 +383,10 @@ function applyFilters(keepScroll) {
     year: (a, b) => (Number(a.year) || 9999) - (Number(b.year) || 9999) || a.artist.localeCompare(b.artist),
   }[sort];
   filtered.sort(cmp);
-  $("count").textContent = filtered.length === rows.length ? `${rows.length} shown` : `${filtered.length} of ${rows.length}`;
-  $("empty").hidden = filtered.length > 0;
-  $("empty").textContent = S.loading ? "Loading your collection from Discogs…" : "No records match these filters.";
+  const idle = !gridOn && !words.length && !scanKeys;
+  $("count").textContent = idle ? "" : filtered.length === rows.length ? `${rows.length}` : `${filtered.length} of ${rows.length}`;
+  $("empty").textContent = S.loading ? "Loading your collection from Discogs…" : idle ? "" : "No matches";
+  $("empty").hidden = filtered.length > 0 || !$("empty").textContent;
   const want = keepScroll ? Math.max(shown, PAGE) : PAGE;
   shown = 0;
   $("grid").innerHTML = "";
@@ -646,7 +622,7 @@ async function poll() {
 // ---- wiring ----
 
 let qTimer;
-$("q").addEventListener("input", () => { if (scanKeys) { scanKeys = null; renderSummary(); } clearTimeout(qTimer); qTimer = setTimeout(() => applyFilters(false), 120); });
+$("q").addEventListener("input", () => { scanKeys = null; clearTimeout(qTimer); qTimer = setTimeout(() => applyFilters(false), 120); });
 $("genre").addEventListener("change", () => applyFilters(false));
 $("sort").addEventListener("change", () => applyFilters(false));
 $("fill-easy").onclick = fillEasy;
@@ -663,22 +639,13 @@ $("drawer").addEventListener("click", e => {
   if (chip) setTag(chip.dataset.k, chip.dataset.tag, chip);
 });
 $("tagf").addEventListener("change", () => applyFilters(false));
-function toggleStatus(k) {
-  activeStatuses.has(k) ? activeStatuses.delete(k) : activeStatuses.add(k);
-  renderSummary();
+$("grid-toggle").onclick = () => {
+  gridOn = !gridOn;
+  try { localStorage.setItem("gridOn", gridOn ? "1" : "0"); } catch (e) {}
+  renderGridToggle();
   applyFilters(false);
-}
-$("clear-status").onclick = () => { activeStatuses.clear(); scanKeys = null; renderSummary(); applyFilters(false); };
-$("bar").addEventListener("mousemove", e => {
-  const t = e.target.dataset.tip, tip = $("tip");
-  if (!t) { tip.style.display = "none"; return; }
-  tip.textContent = t; tip.style.display = "block";
-  tip.style.left = Math.min(e.clientX + 12, innerWidth - tip.offsetWidth - 8) + "px";
-  tip.style.top = (e.clientY + 16) + "px";
-});
-$("bar").addEventListener("mouseleave", () => { $("tip").style.display = "none"; });
-// Click a part of the bar to filter by it; click more parts to combine, click again to drop
-$("bar").addEventListener("click", e => { const s = e.target.dataset.s; if (s) toggleStatus(s); });
+};
+renderGridToggle();
 document.addEventListener("keydown", e => {
   const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (e.key === "Escape" && openKey) { closeDrawer(); return; }
@@ -717,7 +684,7 @@ async function scanCode(code) {
     applyFilters(false);
     openDrawer(m[0].key, true);
   } else if (m.length > 1) {
-    $("q").value = "";
+    $("q").value = code;   // clearing the box shows everything again
     scanKeys = new Set(m.map(x => x.key));
     renderSummary();
     applyFilters(false);
