@@ -17,7 +17,7 @@ source venv/bin/activate
 pip install Pillow requests tqdm bleak loguru
 ```
 
-You'll need a Discogs personal token. Get one at [discogs.com/settings/developers](https://www.discogs.com/settings/developers). The app asks for it on first run and saves it to `~/.discogs_token`.
+You'll need a Discogs personal token. Get one at [discogs.com/settings/developers](https://www.discogs.com/settings/developers). The app asks for it on first run and saves it to `~/.discogs_token`. You can also set it in the `DISCOGS_TOKEN` environment variable, which takes priority over the file.
 
 ## Usage
 

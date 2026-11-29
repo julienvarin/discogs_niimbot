@@ -34,7 +34,10 @@ USER_AGENT = "DiscogsNiimbot/1.0"
 # === Token management ===
 
 def load_token():
-    """Read Discogs personal token from ~/.discogs_token, prompting on first run."""
+    """Read Discogs personal token from $DISCOGS_TOKEN or ~/.discogs_token, prompting on first run."""
+    env_token = os.environ.get("DISCOGS_TOKEN", "").strip()
+    if env_token:
+        return env_token
     if os.path.exists(TOKEN_PATH):
         with open(TOKEN_PATH) as f:
             token = f.read().strip()
