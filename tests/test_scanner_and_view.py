@@ -429,6 +429,76 @@ class PromptTests(TempFilesMixin, unittest.TestCase):
         self.assertEqual([r["release_id"] for r in result], [101])
 
 
+class AppModeTests(TempFilesMixin, unittest.TestCase):
+    """--app: scan + print from the page (Discogs and printer mocked)."""
+
+    def setUp(self):
+        super().setUp()
+        self.col = [rec(101, 1, "Aphex Twin", "SAW", catnos=["WARP CD 123"], notes="n", style="Ambient")]
+        self.queue = pla.PrintQueue()
+        self.backend = pla.ViewBackend(self.col, "tok", "me", self.queue, app_mode=True,
+                                       labels_dir=os.path.join(self.tmp, "labels"))
+        self.server = cv.CollectionViewServer(self.backend)
+        self.base = self.server.start().split("/?")[0]
+
+    def tearDown(self):
+        self.server.stop()
+        super().tearDown()
+
+    def post(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"X-View-Token": self.server.token, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return json.loads(e.read())
+
+    def test_scan_endpoint(self):
+        res = self.post("/api/scan", {"code": "warp-cd-123"})
+        self.assertEqual(res["matches"], [{"key": "101:1", "how": "catno"}])
+
+    def test_prepare_then_print(self):
+        self.assertFalse(self.post("/api/print", {"action": "prepare"})["ok"])  # nothing queued
+        self.queue.add(self.col[0])
+        self.assertTrue(self.post("/api/print", {"action": "prepare"})["ok"])
+        self.assertEqual(self.post("/api/print", {"action": "prepare"})["error"], "A print job is already running.")
+
+        def fake_generate(data, path):
+            from PIL import Image
+            Image.new("RGB", (768, 460), "white").save(path)
+
+        with mock.patch.object(pla, "build_label_data", return_value={"Artist - Title": "Aphex Twin - SAW"}), \
+                mock.patch.object(pla, "generate_label", side_effect=fake_generate):
+            self.backend.run_job(self.backend.jobs.get_nowait())
+        st = self.backend.print_state()
+        self.assertEqual(st["stage"], "ready")
+        self.assertNotIn("path", st["labels"][0])  # local paths aren't sent to the page
+        img = urllib.request.urlopen(f"{self.base}{st['labels'][0]['image']}?t={self.server.token}").read()
+        self.assertTrue(img.startswith(b"\x89PNG"))
+
+        async def fake_print_all(files, on_progress=None):
+            return list(files)
+
+        self.assertTrue(self.post("/api/print", {"action": "print", "indices": [0]})["ok"])
+        with mock.patch.object(pla, "_print_all", fake_print_all), \
+                mock.patch.object(pla.requests, "post", return_value=Resp(204)), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            self.backend.run_job(self.backend.jobs.get_nowait())
+        st = self.backend.print_state()
+        self.assertEqual((st["stage"], st["labels"][0]["printed"]), ("done", True))
+        self.assertEqual(len(self.queue), 0)
+        self.assertEqual([e["release_id"] for e in pla.load_print_log()], [101])
+
+    def test_print_refused_outside_app_mode(self):
+        self.backend.app_mode = False
+        self.assertIn("--app", self.post("/api/print", {"action": "prepare"})["error"])
+
+    def test_quit(self):
+        self.post("/api/quit", {})
+        self.assertTrue(self.backend.quit_event.is_set())
+
+
 class EditPanelTests(TempFilesMixin, unittest.TestCase):
     def run_panel(self, r, keys, **kw):
         keys = iter(keys)

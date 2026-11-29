@@ -207,6 +207,14 @@ class CollectionViewServer:
       save_details()      persist the release cache
       version()           -> int             bumps on any data change
       username            str
+    and, for the app mode (printing from the page):
+      app_mode            bool               True when the page may print
+      loading             bool               collection still being fetched
+      scan(code)          -> [(rec, how)]    catalog number / barcode lookup
+      print_state()       -> dict            current print job
+      print_action(body)  -> (ok, error)     prepare / print / reset
+      label_file(name)    -> path | None     generated label PNG to serve
+      quit()              stop the app
     """
 
     def __init__(self, backend, host="127.0.0.1", port=0):
@@ -278,7 +286,14 @@ class CollectionViewServer:
             "queue_size": len(self.backend.queue),
             "details": dict(self.details),
             "missing_details": len(self._needs_details(ctx)),
+            "app_mode": bool(getattr(self.backend, "app_mode", False)),
+            "loading": bool(getattr(self.backend, "loading", False)),
+            "print": self._print_state(),
         }
+
+    def _print_state(self):
+        fn = getattr(self.backend, "print_state", None)
+        return fn() if fn else {"stage": "idle", "labels": []}
 
     def row(self, rec):
         return build_row(rec, self.backend.context(), self.backend.queue.keys())
@@ -375,15 +390,30 @@ class _Handler(BaseHTTPRequestHandler):
             with open(TEMPLATE_PATH, encoding="utf-8") as f:
                 html = f.read()
             return self._send(200, html.replace("__VIEW_TOKEN__", self.view.token), "text/html")
+        v = self.view
         if u.path == "/api/state":
-            return self._json(200, self.view.state())
+            return self._json(200, v.state())
         if u.path == "/api/version":
-            v = self.view
             return self._json(200, {
                 "version": v.backend.version(),
                 "details": dict(v.details),
                 "queue_size": len(v.backend.queue),
+                "loading": bool(getattr(v.backend, "loading", False)),
+                "print": v._print_state(),
             })
+        if u.path.startswith("/labels/"):
+            fn = getattr(v.backend, "label_file", None)
+            path = fn(os.path.basename(u.path)) if fn else None
+            if not path:
+                return self._send(404, "Not found", "text/plain")
+            with open(path, "rb") as f:
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self._send(404, "Not found", "text/plain")
 
     def do_POST(self):
@@ -399,6 +429,25 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 v.start_details_fetch()
             return self._json(200, {"ok": True, "details": dict(v.details)})
+
+        if u.path == "/api/scan":
+            fn = getattr(v.backend, "scan", None)
+            hits = fn(str(body.get("code", ""))) if fn else []
+            return self._json(200, {"ok": True, "matches": [
+                {"key": record_key(r), "how": how} for r, how in hits]})
+
+        if u.path == "/api/print":
+            fn = getattr(v.backend, "print_action", None)
+            if not fn or not getattr(v.backend, "app_mode", False):
+                return self._json(400, {"ok": False, "error": "Printing from the page needs the app (--app)."})
+            ok, err = fn(body)
+            return self._json(200 if ok else 409, {"ok": ok, "error": err, "print": v._print_state()})
+
+        if u.path == "/api/quit":
+            fn = getattr(v.backend, "quit", None)
+            if fn:
+                fn()
+            return self._json(200, {"ok": True})
 
         rec = v.find(str(body.get("key", "")))
         if rec is None:

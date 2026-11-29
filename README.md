@@ -19,11 +19,31 @@ pip install Pillow requests tqdm bleak loguru
 
 You'll need a Discogs personal token. Get one at [discogs.com/settings/developers](https://www.discogs.com/settings/developers). The app asks for it on first run and saves it to `~/.discogs_token`. You can also set it in the `DISCOGS_TOKEN` environment variable, which takes priority over the file.
 
+## Mac app (Dock icon)
+
+Build the app once (from the project folder, after the setup above):
+
+```bash
+./macos/build_app.sh
+```
+
+This creates **Discogs Labels.app** in `~/Applications`. Open it once from Finder, then drag it to the Dock.
+
+Clicking the icon starts the tool in the background and opens your collection in its own window (a Chrome app window if Chrome is installed, otherwise your default browser). There's no terminal involved:
+
+- **Scan or search:** scan a catalog number or barcode with the page open (no need to click the search box first). The record opens straight away; after *Save*, the panel closes, ready for the next scan.
+- **Print:** open a record and choose *Queue for printing*. Then use **Print (N)** at the top: *Make labels* shows a preview of each label, untick any you don't want, and *Print*. Printed labels are logged and marked on Discogs as usual.
+- **Quit** (top right) stops the app. Clicking the icon while it's running just brings the window back.
+
+The first launch asks for your Discogs token. macOS also asks once for Bluetooth access when you first print. Logs go to `~/Library/Logs/DiscogsLabels.log`. If you move the project folder, run `build_app.sh` again.
+
+The same mode works without the app: `python3 print_labels_api.py --app`.
+
 ## Usage
 
 ```bash
 source venv/bin/activate
-python3 print_labels_api.py              # add --view to open the collection view, --full-refresh to re-fetch everything
+python3 print_labels_api.py              # terminal mode; --view also opens the collection view, --full-refresh re-fetches everything
 ```
 
 1. Type to search your collection by artist, title, or label. Press a number to pick a result.

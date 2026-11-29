@@ -158,6 +158,21 @@ textarea { min-height: 120px; resize: vertical; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 18px 0 0; font-size: 13px; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; }
+.head-row { display: flex; align-items: flex-start; gap: 12px; }
+.head-row > div { flex: 1; min-width: 0; }
+.labels { display: grid; gap: 10px; margin-top: 14px; }
+.lbl { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--bg); cursor: pointer; }
+.lbl img { grid-column: 1 / -1; width: 100%; aspect-ratio: 384 / 230; object-fit: contain; background: #fff; border-radius: 4px; border: 1px solid var(--border); }
+.lbl .c { min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.lbl.done { opacity: .55; }
+.qlist { list-style: none; padding: 0; margin: 14px 0 0; display: grid; gap: 6px; }
+.qlist li { display: flex; gap: 8px; align-items: center; justify-content: space-between; border: 1px solid var(--border); border-radius: 8px; padding: 6px 6px 6px 10px; }
+.qlist li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 40; background: var(--text); color: var(--bg);
+  padding: 8px 14px; border-radius: 8px; display: none; max-width: calc(100vw - 32px);
+}
+.toast.show { display: block; }
 .banner { display: none; background: var(--s-missing_both); color: #fff; padding: 8px 24px; text-align: center; }
 .banner.show { display: block; }
 
@@ -171,8 +186,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
 <body>
 <div class="banner" id="banner">Lost connection to the terminal session. Restart <code>print_labels_api.py</code> and press Ctrl+G.</div>
 <header>
-  <h1>Collection</h1>
-  <div class="sub" id="sub">Loading…</div>
+  <div class="head-row">
+    <div><h1>Collection</h1><div class="sub" id="sub">Loading…</div></div>
+    <button id="quit" hidden title="Stop the app">Quit</button>
+  </div>
   <div class="progress-head">
     <span class="big" id="pct">–</span>
     <button class="clear" id="clear-status" hidden>Show all</button>
@@ -194,7 +211,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
     <button id="fill-easy" title="Write the only Discogs style into Collection Style for every '1 click' record">Fill 1 click</button>
     <button id="fetch-details" title="Fetch /releases/{id} for records without cached details (styles, country, barcodes), ~1 per second">Fetch details</button>
     <span class="task" id="task"></span>
-    <span class="queue-pill" id="queue" title="Records selected for the next print batch in the terminal" hidden>0 queued</span>
+    <button class="primary" id="print-btn" hidden>Print</button>
     <span class="count" id="count"></span>
   </div>
 </div>
@@ -203,6 +220,12 @@ dd { margin: 0; overflow-wrap: anywhere; }
   <div class="empty" id="empty" hidden>No records match these filters.</div>
   <div id="sentinel"></div>
 </main>
+
+<div id="print-wrap">
+  <div class="drawer-bg" id="print-bg"></div>
+  <aside class="drawer" id="print-panel" role="dialog" aria-modal="true" aria-label="Print"></aside>
+</div>
+<div class="toast" id="toast" role="status"></div>
 
 <div id="drawer-wrap">
   <div class="drawer-bg" id="drawer-bg"></div>
@@ -221,6 +244,11 @@ let activeStatuses = new Set();
 let openKey = null;
 let dirty = false;            // drawer has unsaved edits
 let bulk = null;              // running bulk fill {stop}
+let scanKeys = null;          // set of keys when a scan matched several records
+let fromScan = false;         // drawer was opened by a scan: close it after Save
+let printOpen = false;
+let printSel = new Set();     // label indices ticked in the print panel
+let printSig = "";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -320,14 +348,21 @@ function renderSummary() {
       data-tip="${esc(tip)}" aria-label="${esc(tip)}" aria-pressed="${activeStatuses.has(s.key)}"></button>`;
   }).join("");
   $("bar").classList.toggle("filtering", activeStatuses.size > 0);
-  $("clear-status").hidden = !activeStatuses.size;
+  $("clear-status").hidden = !activeStatuses.size && !scanKeys;
   if (!bulk) {  // while a bulk fill runs, the button is its Stop button
     const easy = sm.counts.easy;
     $("fill-easy").textContent = `Fill 1 click (${easy})`;
     $("fill-easy").disabled = !easy || !S.has_style_field;
   }
-  $("queue").textContent = `${S.queue_size} queued`;
-  $("queue").hidden = !S.queue_size;
+  renderPrintButton();
+  $("quit").hidden = !S.app_mode;
+  if (S.loading) $("sub").textContent = "Loading your collection from Discogs…";
+}
+
+function renderPrintButton() {
+  const busy = S.print && S.print.stage !== "idle";
+  $("print-btn").hidden = !S.queue_size && !busy;
+  $("print-btn").textContent = S.queue_size ? `Print (${S.queue_size})` : "Print";
 }
 
 function fillGenres() {
@@ -359,7 +394,7 @@ function applyFilters(keepScroll) {
   const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean);
   const gv = $("genre").value;
   const order = statusOrder();
-  filtered = rows.filter(r =>
+  filtered = scanKeys ? rows.filter(r => scanKeys.has(r.key)) : rows.filter(r =>
     (!activeStatuses.size || activeStatuses.has(r.status)) &&
     (!gv || (gv.startsWith("g:") ? r.genres.includes(gv.slice(2)) :
              r.style.split(",").map(x => x.trim()).includes(gv.slice(2)))) &&
@@ -375,6 +410,7 @@ function applyFilters(keepScroll) {
   filtered.sort(cmp);
   $("count").textContent = filtered.length === rows.length ? `${rows.length} shown` : `${filtered.length} of ${rows.length}`;
   $("empty").hidden = filtered.length > 0;
+  $("empty").textContent = S.loading ? "Loading your collection from Discogs…" : "No records match these filters.";
   const want = keepScroll ? Math.max(shown, PAGE) : PAGE;
   shown = 0;
   $("grid").innerHTML = "";
@@ -415,10 +451,11 @@ function replaceRow(row) {
 
 // ---- drawer ----
 
-function openDrawer(key) {
+function openDrawer(key, scanned = false) {
   const r = byKey.get(key);
   if (!r) return;
   if (dirty && openKey !== key && !confirm("Discard unsaved changes?")) return;
+  fromScan = scanned;
   openKey = key;
   dirty = false;
   renderDrawer(r);
@@ -521,6 +558,9 @@ async function saveDrawer(next) {
   if (next && pos >= 0 && pos < filtered.length - 1) {
     openDrawer(filtered[pos + 1].key);
     msg(edits.length ? "Saved previous record." : "", "ok");
+  } else if (fromScan && edits.length) {
+    closeDrawer();   // ready for the next scan
+    toast(`Saved: ${last.artist} – ${last.title}`);
   } else {
     renderDrawer(last);
     msg(edits.length ? "Saved to Discogs." : "Nothing changed.", edits.length ? "ok" : "");
@@ -533,7 +573,10 @@ async function toggleQueue(r) {
     S.queue_size = res.queue_size;
     replaceRow(res.row);
     if (!dirty) renderDrawer(res.row);
-    msg(res.row.queued ? "Queued — press Enter on an empty line in the terminal to print." : "Removed from the queue.", "ok");
+    renderPrintButton();
+    msg(res.row.queued ? (S.app_mode ? "Queued. Use Print at the top when you're ready."
+                                     : "Queued. Press Enter on an empty line in the terminal to print.")
+                       : "Removed from the queue.", "ok");
   }
 }
 
@@ -592,8 +635,8 @@ async function poll() {
   try {
     const v = await api("/api/version");
     const wasRunning = S && S.details && S.details.running;
-    if (S) { S.details = v.details; S.queue_size = v.queue_size; renderTasks(); $("queue").textContent = `${v.queue_size} queued`; $("queue").hidden = !v.queue_size; }
-    if (!S || (v.version !== S.version && !bulk)) await load();
+    if (S) { S.details = v.details; S.queue_size = v.queue_size; S.print = v.print; onPrintStage(); renderTasks(); renderPrintButton(); if (printOpen) renderPrint(); }
+    if (!S || (v.version !== S.version && !bulk) || (S.loading && !v.loading)) await load();
     else if (wasRunning && !v.details.running) await load();
   } catch (e) {
     $("banner").classList.add("show");
@@ -603,7 +646,7 @@ async function poll() {
 // ---- wiring ----
 
 let qTimer;
-$("q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(() => applyFilters(false), 120); });
+$("q").addEventListener("input", () => { if (scanKeys) { scanKeys = null; renderSummary(); } clearTimeout(qTimer); qTimer = setTimeout(() => applyFilters(false), 120); });
 $("genre").addEventListener("change", () => applyFilters(false));
 $("sort").addEventListener("change", () => applyFilters(false));
 $("fill-easy").onclick = fillEasy;
@@ -625,7 +668,7 @@ function toggleStatus(k) {
   renderSummary();
   applyFilters(false);
 }
-$("clear-status").onclick = () => { activeStatuses.clear(); renderSummary(); applyFilters(false); };
+$("clear-status").onclick = () => { activeStatuses.clear(); scanKeys = null; renderSummary(); applyFilters(false); };
 $("bar").addEventListener("mousemove", e => {
   const t = e.target.dataset.tip, tip = $("tip");
   if (!t) { tip.style.display = "none"; return; }
@@ -639,13 +682,169 @@ $("bar").addEventListener("click", e => { const s = e.target.dataset.s; if (s) t
 document.addEventListener("keydown", e => {
   const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if (e.key === "Escape" && openKey) { closeDrawer(); return; }
+  if (e.key === "Escape" && printOpen) { closePrint(); return; }
   if (e.key === "/" && !inField) { e.preventDefault(); $("q").focus(); return; }
+  // A barcode scanner just types: send keys typed outside a field to the search box
+  if (!inField && !openKey && !printOpen && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    const q = $("q");
+    q.focus();
+    q.value += e.key;
+    q.dispatchEvent(new Event("input"));
+  }
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && openKey) { e.preventDefault(); saveDrawer(e.shiftKey); }
 });
 new IntersectionObserver(es => { if (es.some(x => x.isIntersecting)) renderMore(); }, { rootMargin: "800px" }).observe($("sentinel"));
 
-load();
-setInterval(poll, 4000);
+// ---- scanning ----
+
+function toast(text) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove("show"), 3500);
+}
+
+async function scanCode(code) {
+  code = code.trim();
+  if (!code) return;
+  let res;
+  try { res = await api("/api/scan", { code }); } catch (e) { return; }
+  const m = res.matches || [];
+  if (m.length === 1) {
+    $("q").value = "";
+    applyFilters(false);
+    openDrawer(m[0].key, true);
+  } else if (m.length > 1) {
+    $("q").value = "";
+    scanKeys = new Set(m.map(x => x.key));
+    renderSummary();
+    applyFilters(false);
+    toast(`${m.length} records match “${code}”, pick one`);
+  } else if (/\d/.test(code)) {
+    toast(`Nothing in your collection matches “${code}”`);
+  }
+}
+$("q").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); scanCode($("q").value); } });
+
+// ---- printing ----
+
+function openPrint() {
+  printOpen = true;
+  printSig = "";
+  renderPrint();
+  $("print-wrap").classList.add("open");
+}
+function closePrint() {
+  printOpen = false;
+  $("print-wrap").classList.remove("open");
+}
+
+function renderPrint() {
+  const P = S.print || { stage: "idle", labels: [] };
+  const queued = rows.filter(r => r.queued);
+  const sig = JSON.stringify([P, queued.map(r => r.key), [...printSel]]);
+  if (sig === printSig) return;
+  printSig = sig;
+  let h = `<button class="x" id="p-close" aria-label="Close">×</button><h2 style="font-size:17px;margin:0">Print</h2>`;
+  if (!S.app_mode) {
+    h += `<p class="hint">Printing from this page works when you start the tool from the app icon (or <code>--app</code>).
+      In the terminal, press Enter on an empty line to print the queued records.</p>`;
+  }
+  if (P.stage === "idle" || P.stage === "error") {
+    if (P.stage === "error") h += `<div class="msg err">${esc(P.message)}</div>`;
+    h += queued.length
+      ? `<ul class="qlist">${queued.map(r => `<li><span>${esc(r.artist)} – ${esc(r.title)}</span>
+          <button data-unq="${esc(r.key)}" aria-label="Remove">×</button></li>`).join("")}</ul>`
+      : `<p class="hint">Nothing queued. Open a record and choose “Queue for printing”.</p>`;
+    h += `<div class="row"><button class="primary" id="p-make" ${!S.app_mode || !queued.length ? "disabled" : ""}>Make labels</button></div>`;
+  } else if (P.stage === "preparing") {
+    h += `<div class="msg">${esc(P.message || "Making labels…")}</div>`;
+  } else {
+    const pending = P.labels.map((l, i) => i).filter(i => !P.labels[i].printed);
+    h += `<div class="labels">${P.labels.map((l, i) => `
+      <label class="lbl${l.printed ? " done" : ""}">
+        ${l.printed ? "<span>✓</span>" : `<input type="checkbox" data-i="${i}" ${printSel.has(i) ? "checked" : ""} ${P.stage === "printing" ? "disabled" : ""}>`}
+        <span class="c">${esc(l.caption)}${l.printed ? " <span class='hint'>· printed</span>" : ""}</span>
+        <img src="${esc(l.image)}?t=${TOKEN}" alt="Label preview">
+      </label>`).join("")}</div>`;
+    const n = pending.filter(i => printSel.has(i)).length;
+    if (P.stage === "printing") {
+      h += `<div class="msg">${esc(P.message || "Printing…")}</div>`;
+    } else {
+      if (P.message) h += `<div class="msg ${P.stage === "done" ? "ok" : "err"}">${esc(P.message)}</div>`;
+      h += `<div class="row">
+        ${pending.length ? `<button class="primary" id="p-print" ${n ? "" : "disabled"}>Print ${n} label${n === 1 ? "" : "s"}</button>` : ""}
+        <button id="p-reset">${P.stage === "done" && !pending.length ? "Done" : "Start over"}</button></div>`;
+    }
+  }
+  $("print-panel").innerHTML = h;
+  $("p-close").onclick = closePrint;
+  $("print-panel").querySelectorAll("[data-unq]").forEach(b => b.onclick = async () => {
+    const res = await api("/api/queue", { key: b.dataset.unq, queued: false });
+    if (res.ok) { S.queue_size = res.queue_size; replaceRow(res.row); renderPrint(); }
+  });
+  $("print-panel").querySelectorAll("[data-i]").forEach(c => c.onchange = () => {
+    c.checked ? printSel.add(+c.dataset.i) : printSel.delete(+c.dataset.i);
+    renderPrint();
+  });
+  const make = $("p-make");
+  if (make) make.onclick = () => printAction({ action: "prepare" });
+  const pr = $("p-print");
+  if (pr) pr.onclick = () => printAction({ action: "print", indices: [...printSel] });
+  const rs = $("p-reset");
+  if (rs) rs.onclick = () => printAction({ action: "reset" });
+}
+
+async function printAction(body) {
+  const res = await api("/api/print", body);
+  if (!res.ok) { toast(res.error || "Could not start"); return; }
+  S.print = res.print;
+  onPrintStage();
+  renderPrintButton();
+  renderPrint();
+  tickSoon();
+}
+
+// Tick every label of a newly made batch by default
+let lastBatch = "";
+function onPrintStage() {
+  const labels = (S.print && S.print.labels) || [];
+  const batch = labels.map(l => l.image).join("|");
+  if (batch !== lastBatch) {
+    lastBatch = batch;
+    printSel = new Set(labels.map((l, i) => i).filter(i => !labels[i].printed));
+  }
+}
+
+$("print-btn").onclick = openPrint;
+$("print-bg").onclick = closePrint;
+$("quit").onclick = async () => {
+  if (!confirm("Stop the label printer app?")) return;
+  stopped = true;
+  clearTimeout(tickTimer);
+  try { await api("/api/quit", {}); } catch (e) {}
+  document.body.innerHTML = `<p style="padding:40px;text-align:center;color:var(--muted)">Stopped. Click the app icon to start it again.</p>`;
+  setTimeout(() => window.close(), 300);
+};
+
+// ---- polling (fast while a print job runs) ----
+
+let tickTimer, stopped = false;
+function busy() { return S && S.print && (S.print.stage === "preparing" || S.print.stage === "printing"); }
+async function tick() {
+  if (stopped) return;
+  await poll();
+  if (stopped) return;
+  if (S) onPrintStage();
+  if (printOpen) renderPrint();
+  clearTimeout(tickTimer);
+  tickTimer = setTimeout(tick, busy() || (S && S.loading) ? 800 : 4000);
+}
+function tickSoon() { clearTimeout(tickTimer); tickTimer = setTimeout(tick, 500); }
+
+load().then(tick);
 </script>
 </body>
 </html>

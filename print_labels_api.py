@@ -16,6 +16,7 @@ import termios
 import math
 import time
 import subprocess
+import queue as queue_mod
 import threading
 import unicodedata
 from datetime import datetime
@@ -1766,13 +1767,130 @@ def edit_record_fields(record, token, username, collection, allow_queue=False, n
 
 
 class ViewBackend:
-    """Adapter between collection_view's web server and this script's helpers."""
+    """Adapter between collection_view's web server and this script's helpers.
 
-    def __init__(self, collection, token, username, queue):
+    In app mode (--app) the page also prints: print jobs are put on
+    `self.jobs` and run by the main thread (run_app), which keeps Bluetooth
+    on the main thread and off the HTTP threads.
+    """
+
+    def __init__(self, collection, token, username, queue, app_mode=False, labels_dir=None):
         self.collection = collection
         self.token = token
         self.username = username
         self.queue = queue
+        self.app_mode = app_mode
+        self.loading = False
+        self.labels_dir = labels_dir or os.path.join(SCRIPT_DIR, "labels", f"labels-{datetime.now():%Y-%m-%d}")
+        self.jobs = queue_mod.Queue()
+        self.quit_event = threading.Event()
+        self._batch = 0
+        self._print = {"stage": "idle", "labels": [], "message": "", "done": 0, "total": 0}
+        self._print_lock = threading.Lock()
+
+    # -- app mode: scan, print, quit --
+
+    def scan(self, code):
+        return find_records_by_code(code, self.collection, load_release_cache(), self.token)
+
+    def quit(self):
+        self.quit_event.set()
+        self.jobs.put(None)  # wake the main loop
+
+    def print_state(self):
+        with self._print_lock:
+            st = dict(self._print)
+            st["labels"] = [{k: v for k, v in lb.items() if k not in ("path", "record")}
+                            for lb in self._print["labels"]]
+            return st
+
+    def _set_print(self, **kw):
+        # Not a data change: the page polls the print state separately
+        with self._print_lock:
+            self._print.update(kw)
+
+    def label_file(self, name):
+        with self._print_lock:
+            for lb in self._print["labels"]:
+                if os.path.basename(lb["path"]) == name and os.path.exists(lb["path"]):
+                    return lb["path"]
+        return None
+
+    def print_action(self, body):
+        action = body.get("action")
+        stage = self._print["stage"]
+        if stage in ("preparing", "printing"):
+            return False, "A print job is already running."
+        if action == "prepare":
+            recs = self.queue.items()
+            if not recs:
+                return False, "Nothing queued."
+            self._set_print(stage="preparing", labels=[], message="", done=0, total=len(recs))
+            self.jobs.put(("prepare", recs))
+            return True, None
+        if action == "print":
+            labels = self._print["labels"]
+            idx = [i for i in body.get("indices", range(len(labels))) if 0 <= int(i) < len(labels)]
+            idx = [int(i) for i in idx if not labels[int(i)]["printed"]]
+            if not idx:
+                return False, "No labels selected."
+            self._set_print(stage="printing", message="Starting…", done=0, total=len(idx))
+            self.jobs.put(("print", idx))
+            return True, None
+        if action == "reset":
+            self._set_print(stage="idle", labels=[], message="", done=0, total=0)
+            return True, None
+        return False, "unknown action"
+
+    def run_job(self, job):
+        """Called on the main thread by run_app()."""
+        kind, arg = job
+        try:
+            if kind == "prepare":
+                self._prepare(arg)
+            elif kind == "print":
+                self._print_labels(arg)
+        except Exception as e:  # surface, don't kill the app
+            print(f"  job {kind} failed: {e}")
+            self._set_print(stage="error", message=str(e))
+
+    def _prepare(self, recs):
+        os.makedirs(self.labels_dir, exist_ok=True)
+        self._batch += 1
+        stamp = datetime.now().strftime("%H%M%S")
+        labels = []
+        for i, rec in enumerate(recs):
+            self._set_print(message=f"Making label {i + 1} of {len(recs)}…", done=i)
+            data = build_label_data(rec, self.token, self.username)
+            caption = data.get("Artist - Title", f"record_{i}")
+            safe = "".join(c if c.isalnum() else "_" for c in caption)[:40].strip("_")
+            path = os.path.join(self.labels_dir, f"label_{stamp}_{i:02d}_{safe}.png")
+            generate_label(data, path)
+            labels.append({"key": collection_view.record_key(rec), "caption": caption,
+                           "image": f"/labels/{os.path.basename(path)}", "printed": False,
+                           "path": path, "record": rec})
+        self._set_print(stage="ready", labels=labels, done=len(recs), message="")
+
+    def _print_labels(self, idx):
+        labels = self._print["labels"]
+        label_files = [(i, labels[i]["caption"], labels[i]["path"]) for i in idx]
+        printed = asyncio.run(_print_all(label_files, on_progress=lambda m: self._set_print(message=m)))
+        done_idx = [i for i, _, _ in printed]
+        for i in done_idx:
+            labels[i]["printed"] = True
+        if printed:
+            recs = [labels[i]["record"] for i in done_idx]
+            log_and_sync_printed(recs, [labels[i]["path"] for i in done_idx],
+                                 self.token, self.username, self.collection)
+            for r in recs:
+                self.queue.remove(r)
+        if len(printed) == len(idx):
+            self._set_print(stage="done", done=len(printed),
+                            message=f"Printed {len(printed)} label{'s' if len(printed) != 1 else ''}.")
+        else:
+            last = self._print.get("message", "")
+            self._set_print(stage="ready", done=len(printed),
+                            message=f"{len(printed)} of {len(idx)} printed. {last} Check the printer and try again.")
 
     def context(self):
         return view_context(self.token, self.username)
@@ -1835,6 +1953,95 @@ class ViewBackend:
 
 
 _view_server = None
+
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_STATE_PATH = os.path.expanduser("~/.discogs_niimbot_app")
+
+
+def open_app_window(url):
+    """Open the page in a standalone Chrome window if possible, else the default browser."""
+    chrome = "/Applications/Google Chrome.app"
+    if (sys.platform == "darwin" and os.path.isdir(chrome)
+            and os.environ.get("DISCOGS_APP_BROWSER", "chrome") == "chrome"):
+        try:
+            subprocess.run(["open", "-na", chrome, "--args", f"--app={url}"], check=True)
+            return
+        except Exception:
+            pass
+    import webbrowser
+    webbrowser.open(url)
+
+
+def _running_app_url():
+    """URL of an already running --app instance, or None."""
+    try:
+        with open(APP_STATE_PATH) as f:
+            pid, url = f.read().split(None, 1)
+        os.kill(int(pid), 0)
+        return url.strip()
+    except (OSError, ValueError):
+        return None
+
+
+def run_app(args):
+    """--app: no terminal prompt. Serve the collection page, print from it.
+
+    The server starts first (the page shows "Loading…"), the collection
+    loads on the main thread, then the main thread runs print jobs until the
+    page's Quit button (or Ctrl+C / SIGTERM).
+    """
+    url = _running_app_url()
+    if url:
+        print(f"Already running: {url}")
+        if not args.no_browser:
+            open_app_window(url)
+        return
+    try:
+        with open(TOKEN_PATH) as f:
+            has_token = bool(f.read().strip())
+    except OSError:
+        has_token = False
+    if not has_token:
+        print(f"No Discogs token in {TOKEN_PATH}. Run once from a terminal, or use the macOS app.")
+        sys.exit(1)
+
+    token = load_token()
+    username = get_username(token)
+    print(f"Logged in as: {username}")
+    collection = []
+    backend = ViewBackend(collection, token, username, PRINT_QUEUE, app_mode=True)
+    backend.loading = True
+    port = int(os.environ.get("DISCOGS_VIEW_PORT", "0") or 0)
+    server = collection_view.CollectionViewServer(backend, port=port)
+    url = server.start()
+    with open(APP_STATE_PATH, "w") as f:
+        f.write(f"{os.getpid()} {url}\n")
+    print(f"Collection view: {url}")
+    if not args.no_browser:
+        open_app_window(url)
+
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: backend.quit())
+    try:
+        collection[:] = load_collection(token, username, full_refresh=args.full_refresh)
+        backend.loading = False
+        bump_data_version()
+        sync_pending_prints(token, username, collection)
+        while not backend.quit_event.is_set():
+            job = backend.jobs.get()
+            if job is not None:
+                backend.run_job(job)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+        try:
+            if _running_app_url() == url:
+                os.remove(APP_STATE_PATH)
+        except OSError:
+            pass
+        print("Stopped.")
 
 
 def open_collection_view(collection, token, username, queue=None, open_browser=True):
@@ -2242,33 +2449,39 @@ def resize_for_printer(src_path):
     return img.resize((LABEL_WIDTH, LABEL_HEIGHT), Image.LANCZOS)
 
 
-async def _print_all(label_files):
+async def _print_all(label_files, on_progress=None):
     """Connect once, print all labels sequentially, disconnect.
 
     Returns the list of label tuples that printed successfully (may be a
-    partial list if the connection drops mid-batch).
+    partial list if the connection drops mid-batch). on_progress(message)
+    is called with short status lines (used by the app's print panel).
     """
+    def _say(msg):
+        print(msg)
+        if on_progress:
+            on_progress(msg.strip())
+
     from nimmy.bluetooth import find_device
     from nimmy.printer import PrinterClient
 
     total = len(label_files)
     printed = []
 
-    print("  Scanning for printer...")
+    _say("  Scanning for printer...")
     try:
         device = await find_device("b1")
         printer = PrinterClient(device)
         await printer.connect()
     except Exception as e:
-        print(f"  Error: could not connect to printer ({e}).")
+        _say(f"  Error: could not connect to printer ({e}).")
         return printed
     if not printer.transport.client or not printer.transport.client.is_connected:
-        print("  Error: could not connect to printer.")
+        _say("  Error: could not connect to printer.")
         return printed
     if not printer.char_uuid:
         await printer.find_characteristics()
 
-    print(f"  Connected to {device.name}")
+    _say(f"  Connected to {device.name}")
 
     # Send a heartbeat to let the printer settle before first print
     try:
@@ -2280,14 +2493,14 @@ async def _print_all(label_files):
     try:
         for i, lf in enumerate(label_files):
             _, caption, filepath = lf
-            print(f"  [{i+1}/{total}] {caption}")
+            _say(f"  [{i+1}/{total}] {caption}")
             img = resize_for_printer(filepath)
             await printer.print_image(img, density=3)
             printed.append(lf)
             if i < total - 1:
                 await asyncio.sleep(0.5)
     except Exception as e:
-        print(f"  Print error: {e}")
+        _say(f"  Print error: {e}")
     finally:
         try:
             await printer.disconnect()
@@ -2333,11 +2546,18 @@ def parse_args(argv=None):
                     help="what a scanned catalog number does (default: edit)")
     ap.add_argument("--full-refresh", action="store_true",
                     help="re-fetch the whole collection instead of only page 1")
+    ap.add_argument("--app", action="store_true",
+                    help="no terminal prompt: open the collection page and print from it")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="with --app: don't open a browser window")
     return ap.parse_args(argv)
 
 
 def main():
     args = parse_args()
+    if args.app:
+        os.chdir(SCRIPT_DIR)
+        return run_app(args)
     print("=" * 60)
     print("  DISCOGS LABEL PRINTER (API)")
     print("=" * 60)
